@@ -1,5 +1,5 @@
 """
-R1 read trimming workflow
+R1 read trimming workflow RUN THIS STEPTWO SCRIPT FIRST, TWO MORE AFTER THIS ONE.
 =========================
 
 This program reads the 9 named, gzip-compressed R1 sample files produced by
