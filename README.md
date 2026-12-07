@@ -1,7 +1,7 @@
 These are a series of steps used to take raw, Illumina paired-end reads from two phage display, _Arabidopsis thaliana_ seed libraries selected by recombinant, biochemically active,
 TYPE ONE PROTEIN PHOSPHATASE2 (TOPP2) and provide a list of in-frame client proteins directly bound by the phosphatase. 
 
-STEPONE demultiplexes the hits into three replications of hits from three replications of phage display seed library one, three replications of seed library two, and three 
+**STEPONE:** Demultiplexes the hits into three replications of hits from three replications of phage display seed library one, three replications of seed library two, and three 
 replications from BOVINE SERUM ALBUMIN negative control, based on a 3 base pair bar code.
 
 Demultiplex paired-end Illumina reads using a three-base barcode in R1 and a near-exact sequence motif at a fixed position in R1. Both mates of each accepted pair are written to 
@@ -30,7 +30,7 @@ first two prefix bases ("TC"); that remains an assumption of the input format.
 
 
 
-STEPTWO: This program reads the 9 named, gzip-compressed R1 sample files produced by STEPONE. It does not read R2, combine mates, or process STEPONE's unassigned reads. Each input is 
+**STEPTWO:** This program reads the 9 named, gzip-compressed R1 sample files produced by STEPONE. It does not read R2, combine mates, or process STEPONE's unassigned reads. Each input is 
 processed independently.
 
 For each R1 record, the program:
@@ -52,9 +52,9 @@ Outputs are written beside this script:
 
 The program uses up to 18 worker processes and streams both FASTQ outputs to limit per-sample memory use. `threshold` is defined below but is not used by the current trimming logic.
 
-STEPTHREE
+**STEPTHREE**
 
-STEPFOUR
+**STEPFOUR**
 
-STEPFIVE
+**STEPFIVE**
 
