@@ -3,6 +3,9 @@
 PAIRED R1/R2 TRIMMING - REQUIRED ENTRY POINT FOR THE TOPP2 BSA WORKFLOW
 ========================================================================
 
+THIS PROGRAM IS TO BE RUN FIRST IN STEPTWO. IT WILL CALL BOTH R1_ AND 
+R2_READ_TRIMMING_FUNCTION_TOPP2_BSA SCRIPTS.
+
 PURPOSE
 -------
 This is the recommended entry point for trimming paired-end R1/R2 FASTQ files
