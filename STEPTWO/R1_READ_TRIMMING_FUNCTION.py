@@ -2,6 +2,8 @@
 R1 read trimming workflow
 =========================
 
+IN THE SECOND STEP, RUN THIS PROGRAM FIRST.
+
 This program reads the 9 named, gzip-compressed R1 sample files produced by
 STEPONE. It does not read R2, combine mates, or process STEPONE's unassigned
 reads. Each input is processed independently.
