@@ -1,5 +1,5 @@
 """
-R1 read trimming workflow RUN THIS STEPTWO SCRIPT FIRST, TWO MORE AFTER THIS ONE.
+R1 read trimming workflow
 =========================
 
 This program reads the 9 named, gzip-compressed R1 sample files produced by
@@ -8,9 +8,10 @@ reads. Each input is processed independently.
 
 For each R1 record, the program:
 1. Parses the FASTQ sequence and its Phred quality scores.
-2. Removes the fixed-length 5-prime prefix configured below. The prefix is
-   assumed to contain a two-base read marker, a three-base barcode, and the
-   constant sequence; the program does not check that those bases match.
+2. Searches at the expected 5-prime position for the configured constant
+   sequence using RapidFuzz/Levenshtein distance. At most three total edits
+   (substitutions, insertions, and/or deletions) are accepted. Reads without a
+   match are not trimmed; they are preserved in UNFOUND for later inspection.
 3. If the remaining sequence starts with "AAGC" (directional cloning adaptor),
    removes those four bases.
    Otherwise, prepends "AATTC" (cloned into a cDNA native EcoRI site) and 
@@ -19,20 +20,23 @@ For each R1 record, the program:
    occurrence of "AAGCTTG" and everything after it, if found.
 5. Writes the trimmed record, preserving the remaining quality scores.
 6. Writes a companion R1 record with the viral coat-protein start segment
-   retained before the same trimmed sequence. The existing trimmed output is
-   unchanged and remains the input used by the STEPTWO BSA filter.
+   retained before the same trimmed sequence. That embedded segment is matched
+   with at most two edits, allowing its start to shift by up to three bases
+   because of indels earlier in the constant prefix.
 
 Outputs are written beside this script:
 - One gzip-compressed *_R1_trim.fastq.gz file for each successfully processed
   input sample.
 - One gzip-compressed *_R1_trim_with_virus.fastq.gz companion per sample,
   containing the viral translation-start segment and the trimmed R1 sequence.
-- One *_R1_validation.csv per sample, containing the first 100 record IDs and
-  their before, trimmed, and virus-retained sequences (not a complete
-  per-read validation report).
+- One *_R1_validation.csv per sample, containing the first 100 record IDs,
+  their match status, and before/trimmed/virus-retained sequences.
+- One gzip-compressed *_R1_unfound.fastq.gz per sample inside UNFOUND/,
+  containing original records whose constant prefix or viral segment could
+  not be confidently located.
 - processing_log.txt, containing each worker's result and elapsed run time.
 
-The program uses up to 18 worker processes and streams both FASTQ outputs to
+The program uses up to 18 worker processes and streams all FASTQ outputs to
 limit per-sample memory use. `threshold` is defined below but is not used by
 the current trimming logic.
 """
@@ -47,9 +51,9 @@ import csv
 from Bio import SeqIO
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
-# `re` checks for the expected 5-prime adaptor at the start of the post-prefix
-# sequence.
-import re
+# RapidFuzz provides the Levenshtein edit-distance calculation used for bounded
+# substitutions, insertions, and deletions at short R1 trimming motifs.
+from rapidfuzz.distance import Levenshtein
 # `time` measures the total wall-clock processing time.
 import time
 # Independent sample files are processed concurrently in separate processes.
@@ -75,79 +79,339 @@ threshold = 0.20
 verbose = True
 
 # --- Sequence layout and trimming settings ---
-# Number of fixed bases expected at the start of each R1 sequence:
-# a two-base marker, a three-base barcode, and the constant prefix below.
-# The current code uses the lengths to calculate the cut point; it does not
-# validate the contents of the marker, barcode, or constant prefix.
-PREFIX_START = "tc"  # 2bp prefix indicating read type
-BARCODE_LENGTH = 3   # 3bp variable barcode for sample identification
-# Include the viral segment in the full fixed prefix: the trimmed read removes
-# it, while VIRUS_START_IN_READ below finds it to restore it in the companion.
+# Expected start-of-read layout:
+#   [2 leading bases] [3-base sample barcode] [known constant sequence]
+# The first two bases are not required to equal "tc"; this value is retained
+# as a description/reference, and only its length contributes to the layout.
+PREFIX_START = "tc"
+# The barcode varies by sample, so its content is not searched here. We assume
+# it occupies exactly three bases between the leading bases and the constant.
+BARCODE_LENGTH = 3
+# CONSTANT_PREFIX is the primary sequence landmark for the expected 5-prime
+# layout. It must start immediately after the two leading bases and barcode;
+# no fixed-length fallback is used if it fails to match.
 CONSTANT_PREFIX = "GGAGCTGTCGTATTCCAGTCAGGTGTGATGCTCGGGGATCCGAATTC"
+# Reference total length of the expected leading layout. This is informational
+# only: trimming uses a sequence match and never slices this many bases blindly.
 PREFIX_TOTAL_LENGTH = len(PREFIX_START) + BARCODE_LENGTH + len(CONSTANT_PREFIX)
+# With two leading bases and a three-base barcode, the constant sequence is
+# expected to begin at zero-based index 5 in each read.
+CONSTANT_PREFIX_START_IN_READ = len(PREFIX_START) + BARCODE_LENGTH
+# VIRUS_TRANSLATION_START is contained within CONSTANT_PREFIX. It is matched
+# separately only to extract the observed viral segment for the companion
+# FASTQ; a failed match sends the read to UNFOUND rather than extracting bases
+# at an assumed fixed offset.
 VIRUS_TRANSLATION_START = "ATGCTCGGGGATCCGAATTC" #T7 virus coat protein start codon and downstream sequence encodes, MLGDPNS
 # `.index()` searches inside CONSTANT_PREFIX; defining the motif above alone
 # would not make it present there.
 VIRUS_START_IN_READ = (
-    len(PREFIX_START)
-    + BARCODE_LENGTH
+    CONSTANT_PREFIX_START_IN_READ
     + CONSTANT_PREFIX.index(VIRUS_TRANSLATION_START)
 )
-# Adaptor expected immediately after the fixed prefix. `re.match` anchors this
-# check at the start of the remaining sequence.
+# Levenshtein edit distance is an absolute operation count. One substitution,
+# one insertion, and one deletion each cost one; a read can combine operation
+# types so long as their total does not exceed the limit for that motif.
+# These thresholds are independent rather than one shared allowance.
+MAX_CONSTANT_PREFIX_EDIT_DISTANCE = 3
+MAX_VIRUS_TRANSLATION_START_EDIT_DISTANCE = 2
+# The short adaptor and terminal motifs retain a stricter one-edit allowance.
+MAX_MOTIF_EDIT_DISTANCE = 1
+# Adaptor expected immediately after the fixed prefix.
 ADAPTOR_PATTERN = "AAGC"
+# Terminal 3-prime motif removed with everything following it.
+THREE_PRIME_MOTIF = "AAGCTTGCGG"
+
+
+def find_approximate_motif(seq, motif, max_distance=MAX_MOTIF_EDIT_DISTANCE):
+    """Find an approximate occurrence of `motif` anywhere in `seq`.
+
+    Exact seed pieces locate likely candidate windows, avoiding edit-distance
+    calculations at every base. With at most `d` edits, at least one of `d+1`
+    seed pieces must remain unchanged, so a full search of candidates derived
+    from those seeds remains complete for the bounded edit allowance.
+    Candidate window lengths range from `len(motif)-d` through `len(motif)+d`,
+    accommodating a deletion or insertion. RapidFuzz/Levenshtein counts
+    substitutions, insertions, and deletions as absolute edit operations.
+
+    The result is `(start, end, distance)`. Candidates are ranked by fewest
+    edits, earliest start position, and closest window length to the motif.
+    """
+    if not motif:
+        raise ValueError("Motif cannot be empty.")
+    if max_distance < 0 or max_distance >= len(motif):
+        raise ValueError("max_distance must be non-negative and shorter than motif.")
+
+    # A deletion makes the read-side match shorter; an insertion makes it
+    # longer. Testing this length range is necessary for indel tolerance.
+    min_window_length = len(motif) - max_distance
+    max_window_length = len(motif) + max_distance
+    # With d allowed edits, split the reference into d+1 nonempty seeds. At
+    # most d seeds can be disrupted by edits, so one seed must remain exact.
+    seed_count = max_distance + 1
+    candidate_windows = set()
+
+    for seed_index in range(seed_count):
+        # Integer division partitions the motif into adjacent, near-equal
+        # pieces. The matching read position for a seed proposes a likely
+        # motif start; nearby offsets account for indels before that seed.
+        seed_start = seed_index * len(motif) // seed_count
+        seed_end = (seed_index + 1) * len(motif) // seed_count
+        seed = motif[seed_start:seed_end]
+        search_from = 0
+
+        while True:
+            seed_position = seq.find(seed, search_from)
+            if seed_position == -1:
+                break
+
+            # A preceding insertion or deletion can shift a seed by up to d
+            # bases. This bound also limits the candidate region to nearby reads.
+            expected_start = seed_position - seed_start
+            first_start = max(0, expected_start - max_distance)
+            last_start = min(
+                len(seq) - min_window_length,
+                expected_start + max_distance,
+            )
+            for candidate_start in range(first_start, last_start + 1):
+                for window_length in range(
+                    min_window_length,
+                    max_window_length + 1,
+                ):
+                    candidate_end = candidate_start + window_length
+                    if candidate_end <= len(seq):
+                        candidate_windows.add((candidate_start, candidate_end))
+            search_from = seed_position + 1
+
+    # Seeds only nominate candidate windows. RapidFuzz verifies each candidate
+    # against the complete motif, so a seed hit alone can never cause trimming.
+    matches = []
+    for start, end in candidate_windows:
+        distance = Levenshtein.distance(seq[start:end], motif)
+        if distance <= max_distance:
+            matches.append((start, end, distance))
+
+    if not matches:
+        return None
+
+    # Stable tie-breaking makes repeated runs choose the same alignment even
+    # when a repeated sequence yields multiple windows with equal edit count.
+    return min(
+        matches,
+        key=lambda match: (
+            match[2],
+            match[0],
+            abs((match[1] - match[0]) - len(motif)),
+        ),
+    )
+
+
+def find_approximate_prefix(seq, motif, max_distance=MAX_MOTIF_EDIT_DISTANCE):
+    """Check position-zero windows only for the 5-prime adaptor.
+
+    Unlike a 3-prime motif, this boundary must not match somewhere inside the
+    insert. Candidate lengths include one shorter and one longer base for a
+    possible insertion or deletion, and only the first bases are evaluated.
+    """
+    if not motif:
+        raise ValueError("Motif cannot be empty.")
+    if max_distance < 0 or max_distance >= len(motif):
+        raise ValueError("max_distance must be non-negative and shorter than motif.")
+
+    # This boundary must be at base zero, so unlike find_approximate_motif()
+    # it compares only windows beginning at zero and never searches the insert.
+    candidates = []
+    for window_length in range(
+        len(motif) - max_distance,
+        len(motif) + max_distance + 1,
+    ):
+        distance = Levenshtein.distance(seq[:window_length], motif)
+        if distance <= max_distance:
+            candidates.append((window_length, distance))
+
+    if not candidates:
+        return None
+
+    window_length, distance = min(
+        candidates,
+        key=lambda candidate: (
+            candidate[1],
+            abs(candidate[0] - len(motif)),
+            candidate[0],
+        ),
+    )
+    return 0, window_length, distance
+
+
+def find_expected_window(seq, motif, expected_start, max_distance,
+                         start_tolerance=0):
+    """Find an approximate motif near an expected fixed-prefix position.
+
+    Unlike `find_approximate_motif`, this does not search arbitrary locations.
+    `max_distance` is the allowed number of substitutions, insertions, and
+    deletions within the motif. `start_tolerance` separately controls how far
+    the candidate start may shift from the expected location. This distinction
+    lets upstream indels shift an internal motif without relaxing its own
+    edit-distance limit.
+
+    Candidate window lengths span motif length +/- `max_distance`. Matches are
+    ranked by edit distance, proximity to the expected start, then window
+    length.
+    """
+    if not motif:
+        raise ValueError("Motif cannot be empty.")
+    if max_distance < 0 or max_distance >= len(motif):
+        raise ValueError("max_distance must be non-negative and shorter than motif.")
+    if start_tolerance < 0:
+        raise ValueError("start_tolerance must be non-negative.")
+
+    # Unlike find_approximate_motif(), this checks a small, known location
+    # rather than searching the whole read. For the constant prefix,
+    # start_tolerance is zero because the two leading bases and three-base
+    # barcode have a fixed total length. For the embedded viral motif, it is
+    # three to allow for up to three upstream indels in the constant prefix.
+    matches = []
+    min_window_length = len(motif) - max_distance
+    max_window_length = len(motif) + max_distance
+    first_start = max(0, expected_start - start_tolerance)
+    last_start = expected_start + start_tolerance
+
+    # For every permitted start, compare every plausible read-window length.
+    # RapidFuzz's distance decides whether the observed window is close enough;
+    # all edits are counted together against max_distance.
+    for start in range(first_start, last_start + 1):
+        for window_length in range(
+            min_window_length,
+            max_window_length + 1,
+        ):
+            end = start + window_length
+            if end > len(seq):
+                continue
+            distance = Levenshtein.distance(seq[start:end], motif)
+            if distance <= max_distance:
+                matches.append((start, end, distance))
+
+    if not matches:
+        return None
+
+    # Prefer the alignment with the fewest edits. If tied, prefer the expected
+    # start and then a window length closest to the reference motif.
+    return min(
+        matches,
+        key=lambda match: (
+            match[2],
+            abs(match[0] - expected_start),
+            abs((match[1] - match[0]) - len(motif)),
+        ),
+    )
 
 def trim_r1_5prime_adaptor(seq, qual):
-    """Remove the fixed prefix and handle the expected adaptor just after it.
+    """Trim after a matched constant prefix, or return None if it is absent.
 
     The sequence and quality arrays are sliced in parallel so each retained
     base keeps its original quality. If the adaptor is absent, `AATTC` is
-    prepended with synthetic Phred scores of 0 for those added bases.
+    prepended with synthetic Phred scores of 0 for those added bases. The
+    expected constant prefix must be recognized first; no fixed-length
+    fallback is used because that could discard biological sequence.
     """
-    # Reads too short to contain the assumed prefix cannot be trimmed by this
-    # rule; they are represented as an empty sequence and empty quality list.
-    if len(seq) < PREFIX_TOTAL_LENGTH:
-        return "", []
+    # The first five bases have a known layout (two leading bases plus a
+    # three-base barcode), so keep the prefix start anchored at index 5. Allow
+    # up to three total edits within the constant itself; indels change its end.
+    # If RapidFuzz cannot confirm this sequence at that location, return None.
+    # This is deliberately not replaced by a fixed-length cut.
+    constant_match = find_expected_window(
+        seq,
+        CONSTANT_PREFIX,
+        CONSTANT_PREFIX_START_IN_READ,
+        max_distance=MAX_CONSTANT_PREFIX_EDIT_DISTANCE,
+    )
+    if constant_match is None:
+        return None
 
-    # Drop the same fixed number of bases from sequence and quality.
-    trimmed_seq = seq[PREFIX_TOTAL_LENGTH:]
-    trimmed_qual = qual[PREFIX_TOTAL_LENGTH:]
+    # The end returned by the match is exclusive. Because it reflects the
+    # observed window length, this slice correctly handles in/dels in the
+    # constant sequence while applying the identical boundary to qualities.
+    _, prefix_end, _ = constant_match
 
-    # A matching adaptor is removed. Otherwise keep the rest of the sequence
-    # but insert the fallback bases and matching low-quality scores.
-    if len(trimmed_seq) < 4 or not re.match(ADAPTOR_PATTERN, trimmed_seq[:4]):
+    trimmed_seq = seq[prefix_end:]
+    trimmed_qual = qual[prefix_end:]
+
+    # Once the constant is removed, check for the cloning adaptor only at the
+    # new beginning of the sequence. At most one edit is accepted here.
+    # An insertion/deletion can change its matched length, so use the returned
+    # end index for both sequence and quality arrays.
+    adaptor_match = find_approximate_prefix(trimmed_seq, ADAPTOR_PATTERN)
+    if adaptor_match is None:
+        # Preserve the script's prior fallback when this optional adaptor is
+        # absent: insert the expected "AATTC" sequence and mark its synthetic
+        # quality values as zero. This fallback applies only to the adaptor,
+        # not to the required constant prefix.
         return "AATTC" + trimmed_seq, [0] * len("AATTC") + trimmed_qual
-    return trimmed_seq[4:], trimmed_qual[4:]
+    _, adaptor_end, _ = adaptor_match
+    return trimmed_seq[adaptor_end:], trimmed_qual[adaptor_end:]
 
 
 def trim_r1_3prime_aagcttgcgg(seq, qual):
-    """Remove the first AAGCTTGCGG site and all sequence/quality after that site."""
-    target = "AAGCTTGCGG"
-    # `find` returns the earliest match, or -1 if the motif does not occur.
-    idx = seq.find(target)
-    if idx != -1:
-        return seq[:idx], qual[:idx]
+    """Remove the earliest approximate terminal motif and later bases."""
+    # The helper searches the read for the earliest motif within one edit.
+    # A match indicates the beginning of the region to discard; the motif
+    # itself is excluded by using its start as the slice end.
+    match = find_approximate_motif(seq, THREE_PRIME_MOTIF)
+    if match is not None:
+        start, _, _ = match
+        # Applying the same slice to sequence and qualities preserves their
+        # one-to-one relationship after trimming.
+        return seq[:start], qual[:start]
     return seq, qual
 
 
 def comprehensive_trim_r1(r1_seq, r1_qual):
-    """Apply the 5-prime operation first, then the 3-prime motif truncation."""
-    trimmed_r1_seq, trimmed_r1_qual = trim_r1_5prime_adaptor(r1_seq, r1_qual)
+    """Run the trimming stages in order, or return None for an unmatched prefix.
+
+    Returning None is a deliberate routing signal to process_r1_file(): it
+    means no 5-prime sequence-based trim should be written for this read.
+    """
+    trimmed = trim_r1_5prime_adaptor(r1_seq, r1_qual)
+    if trimmed is None:
+        return None
+    trimmed_r1_seq, trimmed_r1_qual = trimmed
     trimmed_r1_seq, trimmed_r1_qual = trim_r1_3prime_aagcttgcgg(trimmed_r1_seq, trimmed_r1_qual)
     return trimmed_r1_seq, trimmed_r1_qual
 
 
 def comprehensive_trim_r1_with_virus(r1_seq, r1_qual):
-    """Return the existing trimmed read and a companion retaining the viral start."""
-    trimmed_seq, trimmed_qual = comprehensive_trim_r1(r1_seq, r1_qual)
-    if len(r1_seq) < PREFIX_TOTAL_LENGTH:
-        viral_seq, viral_qual = "", []
-    else:
-        viral_end = VIRUS_START_IN_READ + len(VIRUS_TRANSLATION_START)
-        viral_seq = r1_seq[VIRUS_START_IN_READ:viral_end]
-        viral_qual = r1_qual[VIRUS_START_IN_READ:viral_end]
-        if len(viral_seq) != len(VIRUS_TRANSLATION_START):
-            raise ValueError("R1 record is missing the expected viral translation-start segment.")
+    """Build the normal and virus-retained outputs, or return None if uncertain.
+
+    A normal trim requires a constant-prefix match. The companion additionally
+    requires a separate match to the embedded viral sequence; either failure
+    routes the original read to UNFOUND rather than producing a partly
+    sequence-validated result.
+    """
+    trimmed = comprehensive_trim_r1(r1_seq, r1_qual)
+    if trimmed is None:
+        return None
+    trimmed_seq, trimmed_qual = trimmed
+
+    # The viral motif is searched with its own two-edit limit to extract the
+    # observed segment. Up to three indels elsewhere in the constant prefix can
+    # shift this internal motif by up to three bases, hence the separate
+    # start-position tolerance. Failure means the viral frame cannot be
+    # confidently recovered, so preserve the entire record in UNFOUND.
+    virus_match = find_expected_window(
+        r1_seq,
+        VIRUS_TRANSLATION_START,
+        VIRUS_START_IN_READ,
+        max_distance=MAX_VIRUS_TRANSLATION_START_EDIT_DISTANCE,
+        start_tolerance=MAX_CONSTANT_PREFIX_EDIT_DISTANCE,
+    )
+    if virus_match is None:
+        return None
+    # Keep the actual bases found in the read, not the ideal reference motif.
+    # This preserves observed substitutions/indels and their corresponding
+    # quality scores in the companion FASTQ.
+    virus_start, viral_end, _ = virus_match
+    viral_seq = r1_seq[virus_start:viral_end]
+    viral_qual = r1_qual[virus_start:viral_end]
+
     return (
         trimmed_seq,
         trimmed_qual,
@@ -158,13 +422,19 @@ def comprehensive_trim_r1_with_virus(r1_seq, r1_qual):
 
 def process_r1_file(exp_r1_file):
     """Trim one sample FASTQ and write both R1 variants and a sample report."""
-    # Build paths for the input and the two sample-specific outputs.
+    # Derive a stable sample name from the standard *_R1 filename. Each sample
+    # gets its own outputs; unmatched reads go into the shared UNFOUND folder.
     r1_path = os.path.join(input_dir, exp_r1_file)
     pair_name = os.path.basename(r1_path).split("_R1")[0]
     r1_validation_csv = os.path.join(output_dir, f"{pair_name}_R1_validation.csv")
     r1_trim_path = os.path.join(output_dir, f"{pair_name}_R1_trim.fastq.gz")
     r1_trim_with_virus_path = os.path.join(
         output_dir, f"{pair_name}_R1_trim_with_virus.fastq.gz"
+    )
+    unfound_dir = os.path.join(output_dir, "UNFOUND")
+    os.makedirs(unfound_dir, exist_ok=True)
+    r1_unfound_path = os.path.join(
+        unfound_dir, f"{pair_name}_R1_unfound.fastq.gz"
     )
 
     # Missing names are reported as warnings rather than raised exceptions.
@@ -174,41 +444,77 @@ def process_r1_file(exp_r1_file):
             print(f"Warning: File not found: {exp_r1_file}")
         return f"Warning: File not found: {exp_r1_file}"
 
-    # Keep only 100 examples in memory; stream both outputs so the companion
-    # does not double per-sample memory use.
+    # The validation CSV is deliberately only a small inspection sample. FASTQ
+    # records are written as they are read, so this worker does not need to hold
+    # a whole sample in memory.
     before_r1 = []
+    # Write temporary files first. They replace the visible outputs only after
+    # the complete input has been parsed and all writes have succeeded.
     temporary_trim_path = r1_trim_path + ".tmp"
     temporary_virus_path = r1_trim_with_virus_path + ".tmp"
+    temporary_unfound_path = r1_unfound_path + ".tmp"
+    matched_count = 0
+    unfound_count = 0
 
-    # Stream-decompress the FASTQ. SeqIO produces SeqRecord objects whose
-    # `phred_quality` annotation stores the per-base quality scores.
+    # Stream-decompress and parse one record at a time. Biopython stores one
+    # numeric Phred quality score per sequence base in `letter_annotations`.
     try:
         with gzip.open(r1_path, "rt") as r1_handle, \
              gzip.open(temporary_trim_path, "wt") as r1_out, \
-             gzip.open(temporary_virus_path, "wt") as r1_virus_out:
+             gzip.open(temporary_virus_path, "wt") as r1_virus_out, \
+             gzip.open(temporary_unfound_path, "wt") as r1_unfound_out:
             for i, r1 in enumerate(SeqIO.parse(r1_handle, "fastq")):
                 if "phred_quality" not in r1.letter_annotations:
                     raise ValueError(f"Missing quality scores for record {r1.id}.")
 
-                # Keep the original text/quality values before applying the rules.
+                # Preserve the input sequence and qualities before trimming.
+                # The sequence is converted to str for the string matching;
+                # the quality list is retained so the same slices can be used.
                 r1_seq_before = str(r1.seq)
                 r1_qual_before = r1.letter_annotations["phred_quality"]
+
+                trimmed = comprehensive_trim_r1_with_virus(
+                    r1_seq_before,
+                    r1_qual_before,
+                )
+
+                if trimmed is None:
+                    # Preserve the complete original record and its quality
+                    # scores so unmatched reads can be inspected later. Do not
+                    # write an empty or partially trimmed version to outputs.
+                    SeqIO.write(r1, r1_unfound_out, "fastq")
+                    unfound_count += 1
+                    # The CSV samples the first 100 input reads, not the first
+                    # 100 matched reads; therefore it can show UNFOUND cases.
+                    if i < 100:
+                        before_r1.append(
+                            (r1.id, "UNFOUND", r1_seq_before, "", "")
+                        )
+                    continue
 
                 (
                     trimmed_r1_seq,
                     trimmed_r1_qual,
                     viral_r1_seq,
                     viral_r1_qual,
-                ) = comprehensive_trim_r1_with_virus(r1_seq_before, r1_qual_before)
+                ) = trimmed
+                matched_count += 1
 
                 # Save representative examples for the CSV, not every read.
                 if i < 100:
                     before_r1.append(
-                        (r1.id, r1_seq_before, trimmed_r1_seq, viral_r1_seq)
+                        (
+                            r1.id,
+                            "MATCHED",
+                            r1_seq_before,
+                            trimmed_r1_seq,
+                            viral_r1_seq,
+                        )
                     )
 
                 # Biopython requires clearing per-letter annotations before changing
-                # sequence length. Reattach the matching quality scores afterward.
+                # sequence length. Reattach the quality values sliced by the
+                # trimming functions so each output base keeps its original score.
                 r1.letter_annotations = {}
                 r1.seq = Seq(trimmed_r1_seq)
                 r1.letter_annotations["phred_quality"] = trimmed_r1_qual
@@ -224,23 +530,37 @@ def process_r1_file(exp_r1_file):
                 SeqIO.write(viral_record, r1_virus_out, "fastq")
 
         # Replace existing outputs only after the complete input has succeeded.
+        # If parsing or writing fails, the except block below removes temporary
+        # files and re-raises the error rather than reporting false success.
         os.replace(temporary_trim_path, r1_trim_path)
         os.replace(temporary_virus_path, r1_trim_with_virus_path)
+        os.replace(temporary_unfound_path, r1_unfound_path)
     except Exception:
-        for temporary_path in (temporary_trim_path, temporary_virus_path):
+        for temporary_path in (
+            temporary_trim_path,
+            temporary_virus_path,
+            temporary_unfound_path,
+        ):
             if os.path.exists(temporary_path):
                 os.remove(temporary_path)
         raise
 
-    # Write a compact audit sample of the original and trimmed sequences.
+    # Write a compact audit sample after all FASTQ output has completed. For
+    # UNFOUND records, After and With_Virus are blank because no trim was made.
     with open(r1_validation_csv, "w", newline="") as r1_val_out:
         writer = csv.writer(r1_val_out)
-        writer.writerow(["ID", "Before", "After", "With_Virus"])
+        writer.writerow(["ID", "Status", "Before", "After", "With_Virus"])
         writer.writerows(before_r1)
 
     if verbose:
-        print(f"Completed processing: {exp_r1_file}")
-    return f"Completed processing: {exp_r1_file}"
+        print(
+            f"Completed processing: {exp_r1_file} "
+            f"(matched: {matched_count}, unfound: {unfound_count})"
+        )
+    return (
+        f"Completed processing: {exp_r1_file} "
+        f"(matched: {matched_count}, unfound: {unfound_count})"
+    )
 
 if __name__ == "__main__":
     # The input groups below are labels for logging/organization only; both
@@ -268,12 +588,12 @@ if __name__ == "__main__":
 
     start_time = time.time()
 
-    # Independent files can be processed simultaneously. There are 9 tasks;
-    # the pool will use at most 18 worker processes (typically one per task).
-    # Each worker holds its full sample's trimmed records in memory.
+    # Independent sample files can be processed in parallel. There are nine
+    # tasks, so at most nine workers will do useful work even though the pool
+    # limit is 18. Each worker streams records rather than buffering a sample.
     max_workers = 18  # Adjust workers as needed for optimal performance
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        # map preserves input order in the returned results.
+        # map preserves the configured sample order in the result messages.
         results = executor.map(process_r1_file, all_r1_files)
 
     # Exiting the `with` block waits for the workers to finish.
@@ -287,3 +607,23 @@ if __name__ == "__main__":
 
     if verbose:
         print(f"Finished processing. Total time: {elapsed_time} seconds")
+
+"""
+Job ID: 39555428
+Compute host: rome112
+Started: Tue Dec  8 13:29:35 EST 2026
+Working directory: /scratch/adownie/TOPP2
+/usr/bin/python3
+Biopython: 1.77
+Completed processing: ACA_TOPP2_SL2_r3_R1.fastq.gz (matched: 706221, unfound: 619)
+Completed processing: CGA_TOPP2_SL1_r3_R1.fastq.gz (matched: 1449204, unfound: 1089)
+Completed processing: CAA_BSA_r2_R1.fastq.gz (matched: 1073175, unfound: 2014)
+Completed processing: AAA_TOPP2_SL2_r1_R1.fastq.gz (matched: 783027, unfound: 517)
+Completed processing: CCG_BSA_r1_R1.fastq.gz (matched: 1099246, unfound: 2193)
+Completed processing: CCA_TOPP2_SL1_r1_R1.fastq.gz (matched: 1157411, unfound: 1550)
+Completed processing: AAG_TOPP2_SL2_r2_R1.fastq.gz (matched: 987625, unfound: 625)
+Completed processing: CGC_TOPP2_SL1_r2_R1.fastq.gz (matched: 1722331, unfound: 1673)
+Completed processing: CAG_BSA_r3_R1.fastq.gz (matched: 2319867, unfound: 3308)
+Finished processing. Total time: 615.74 seconds
+Completed: Tue Dec  8 13:39:51 EST 2026
+"""
