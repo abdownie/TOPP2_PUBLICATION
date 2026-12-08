@@ -2,7 +2,9 @@
 R1 read trimming workflow
 =========================
 
-IN THE SECOND STEP, RUN THIS PROGRAM FIRST.
+IN THE SECOND STEP, DO NOT RUN THIS PROGRAM ALONE. IT, ALONG WITH 
+R2_READ_TRIMMING_FUNCTION_TOPP2_BSA.py WILL BE CALLED BY
+PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py
 
 This program reads the 9 named, gzip-compressed R1 sample files produced by
 STEPONE. It does not read R2, combine mates, or process STEPONE's unassigned
