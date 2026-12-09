@@ -119,6 +119,8 @@ The current ``Reason`` values are:
 The script does not protect existing output files from being overwritten.
 Choose an output directory accordingly, especially when rerunning it outside
 the accompanying Slurm wrapper.
+
+Author: Pontius
 """
 
 import argparse
