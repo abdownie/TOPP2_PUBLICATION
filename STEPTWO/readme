@@ -135,3 +135,71 @@ For local testing or to run this script directly, from this directory use:
 For interactive or cluster use, see the companion run_paired_read_trimming
 TOPP2_BSA.slurm file for resource settings and environment-specific submission
 instructions.
+
+"""
+When the above file has provided output, run the Revised_filter_for_trimmed_R1_and_R2_TOPP2_BSA.py
+script on the output.
+
+Filter trimmed experimental paired-end reads against negative controls
+=======================================================================
+
+This TOPP2_BSA program is the filtering stage that follows pair-synchronous
+trimming by PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py. It expects the paired
+trimmed R1 and R2 FASTQ files in the two TOPP2_BSA STEPTWO A directories
+named below. The paired trimming program must be run first so that R1 and R2
+records are kept together and share matching mate identifiers.
+
+Do not run the standalone R1 and R2 trimming scripts separately before this
+filter. Those standalone results are not guaranteed to remain pair-synchronous.
+Run run_paired_read_trimming_TOPP2_BSA.slurm instead; it calls the paired
+trimming driver, which in turn calls both R1 and R2 trimming functions.
+
+After paired trimming succeeds, this program loads the three BSA
+negative-control sample pairs, combines their sequences into one comparison
+set, and processes each of the 6 listed experimental sample pairs.
+
+For each experimental pair:
+1. Read R1 and R2 FASTQ records in lockstep. Check that the files end together
+   and that the read identifiers identify the same pair; retain the sequences
+   and R1 ``junction_probe`` metadata. Quality scores and original identifiers
+   are discarded.
+2. Remove duplicate sequence pairs from the comparison work, while preserving
+   every experimental record in the final output. Compare each distinct
+   experimental pair with length-compatible negative-control pairs. The R1 and
+   R2 edit distances must both be within their respective 20% length-based
+   limits against the same negative-control pair for it to be a match.
+3. Group distinct experimental pairs by R1, then use RapidFuzz's batched
+   distance matrix to compare each unique experimental R1 once. Process small
+   query/control blocks so pairs already identified as BSA-like can stop early
+   without allocating a matrix for the entire dataset.
+4. Drop pairs that match a negative control; retain pairs for which no single
+   negative-control pair matches both reads.
+5. Write the retained R1 and R2 sequences as compressed FASTA files, with
+   generated identifiers. The R1 header preserves ``junction_probe`` so Stage
+   A can determine adaptor status against the transcript reference.
+
+Run this program with `--resume` to reuse a sample's existing outputs when both
+compressed FASTA files contain matching generated IDs from the beginning to
+EOF. This is useful if a scheduled job is requeued: completed samples are
+preserved, while incomplete output pairs are regenerated.
+
+Important behavior and limitations:
+- Some trimmed FASTQ paths in the STEPTWO A directories were symlinks (pointers)
+  to `/scratch/adownie/data/fastq/...`. Those links have now been replaced by
+  local copies in the A directories; the external target files were left
+  untouched.
+- `load_trimmed_pairs` discards input quality scores but preserves the short
+  raw junction probe. Output is FASTA, which stores sequences and the probe
+  without inventing quality scores.
+- The code stores the negative pairs, experimental pairs, chunks, and retained
+  pairs in memory. Deduplication and length grouping reduce redundant work, but
+  the approximate R1 search still compares each distinct experimental R1 with
+  many length-compatible control R1 sequences. Large datasets may take a long
+  time even though the distance calculation itself is implemented in RapidFuzz.
+
+The script imports Biopython, NumPy, and RapidFuzz in addition to Python
+standard library modules. NumPy holds RapidFuzz's batched distance results.
+`threshold` is a maximum edit-distance fraction, not a read quality threshold.
+All configured input files are required; a missing file, unequal mate count,
+or mismatched mate identifier stops the run instead of silently producing
+incomplete results.
