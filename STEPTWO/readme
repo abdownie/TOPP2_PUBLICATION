@@ -1,0 +1,137 @@
+PAIRED R1/R2 TRIMMING - REQUIRED ENTRY POINT FOR THE TOPP2 BSA WORKFLOW
+========================================================================
+
+PURPOSE
+-------
+PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py: This is the recommended entry point 
+for trimming paired-end R1/R2 FASTQ files in STEP TWO of the TOPP2 BSA workflow.
+It is the one STEP TWO script that a user should call after STEP ONE has created
+the demultiplexed R1 and R2 files. It coordinates the existing R1 and R2 trimming
+scripts (R1 = R1_READ_TRIMMING_FUNCTION.py and R2 = R2_READ_TRIMMING_FUNCTION.py) 
+so that the reads remain synchronized throughout the complete operation.
+
+REQUIRED SCRIPT SET
+-------------------
+This workflow requires all three of the following scripts:
+
+1. PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py
+   This top-level driver. It reads R1 and R2 together, validates each mate pair,
+   calls the R1 and R2 trimming modules, combines their decisions, and writes
+   paired output files.
+
+2. A_R1_READ_TRIMMING_FUNCTION_TOPP2_BSA/R1_READ_TRIMMING_FUNCTION.py
+   This module contains the R1 trimming logic. This driver imports its
+   `comprehensive_trim_r1_with_paired_mate` function and uses paired R2
+   sequence to validate R1's 3-prime boundary while retaining a raw junction
+   probe in the FASTQ header.
+
+3. A_R2_READ_TRIMMING_FUNCTION_TOPP2_BSA/R2_READ_TRIMMING_FUNCTION.py
+   This module contains the R2 trimming logic. This driver imports its
+   5-prime trimming and motif-matching helpers, then validates R2's 3-prime
+   boundary against the observed R1 constant prefix.
+
+All three scripts must be present in their configured locations. However,
+users normally need to call only this paired script. The R1 and R2 scripts
+provide trimming functions and configuration; this driver supplies the pair-
+level coordination that is missing when they are run independently.
+
+IMPORTANT: Do not run the standalone R1 and R2 trimming scripts as separate
+steps for this workflow. Running them independently can create R1 and R2
+outputs with different numbers or identities of records. This paired driver
+deliberately avoids that problem.
+
+EXPECTED INPUT
+--------------
+After STEP ONE, input FASTQ files are read from:
+
+    /scratch/adownie/TOPP2/STEPONE/TOPP2_BSA_demultiplexed/
+
+For each sample, the paired names have the form:
+
+    <sample>_R1.fastq.gz
+    <sample>_R2.fastq.gz
+
+The nine configured sample names are listed in the SAMPLES tuple below.
+
+PAIR-SYNCHRONOUS LOGIC
+----------------------
+The key principle is to make every decision at the read-pair level:
+
+1. R1 and R2 files are parsed together in record order.
+2. Each conventional read identifier is normalized to remove `/1`, `/2`, or
+   the Illumina CASAVA mate field.
+3. If a record count differs or if the normalized R1/R2 identifiers do not
+   match, processing stops with an error instead of publishing misaligned files.
+4. The R1 function tries the required R1 trimming rules and checks any
+   candidate 3-prime boundary against up to 50 reverse-complemented R2 bases
+   ending at R2's matched 5-prime viral constant.
+5. Before removing either 3-prime viral flank, compare the candidate boundary
+   with the reverse-complemented sequence from the paired read. Require at
+   at least 25 aligned bases at 90% identity. R2's available opposite-read
+   constant-prefix context is compared, up to 47 bases. Unconfirmed candidates
+   are retained and reported rather than removed.
+6. If both mates pass their required 5-prime matches, both trimmed sequences
+   and their quality scores are
+   written to the normal trimmed output files.
+7. If either mate fails, neither trimmed mate is retained. Both ORIGINAL input
+   records, including original quality scores, are instead written together to
+   the R1 and R2 UNFOUND directories.
+
+This pair-level rule means that successful R1 and R2 output files always contain
+the same number of records and correspond to the same read pair positions.
+
+R2 THREE-PRIME BEHAVIOR
+-----------------------
+3-prime trimming is pair-validated against the opposite read's viral flank.
+When the overlap evidence is incomplete or conflicting, the candidate flank
+is retained and the validation CSV/log report it as unconfirmed. Lack of a
+3-prime marker does not quarantine an otherwise valid pair. A confirmed EcoRI
+boundary retains all six `GAATTC` bases. A `GCTT` immediately before it is
+retained and reported as an adaptor candidate because it may instead be native
+cDNA.
+
+OUTPUTS
+-------
+Trimmed R1 FASTQs:
+    A_R1_READ_TRIMMING_FUNCTION_TOPP2_BSA/<sample>_R1_trim.fastq.gz
+
+R1 reads trimmed with the virus translation prefix:
+    A_R1_READ_TRIMMING_FUNCTION_TOPP2_BSA/<sample>_R1_trim_with_virus.fastq.gz
+
+Trimmed R2 FASTQs:
+    A_R2_READ_TRIMMING_FUNCTION_TOPP2_BSA/<sample>_R2_trim.fastq.gz
+
+Unmatched mate pairs, written only from original input records:
+    A_R1_READ_TRIMMING_FUNCTION_TOPP2_BSA/UNFOUND/<sample>_R1_unfound.fastq.gz
+    A_R2_READ_TRIMMING_FUNCTION_TOPP2_BSA/UNFOUND/<sample>_R2_unfound.fastq.gz
+
+The normal `<sample>_R1_trim.fastq.gz` and `<sample>_R2_trim.fastq.gz` filenames
+match the input names expected by the downstream paired filtering script.
+The R1 FASTQ header includes `junction_probe=none` when no adaptor candidate
+was found, or up to 32 raw bases after the viral leader when an `AAGC`
+candidate was removed. This probe is provenance metadata; it does not alter
+the trimmed sequence.
+
+The validation CSV contains only the first 100 input pairs. Counts for every
+pair, including pair-confirmed and unconfirmed 3-prime boundaries, are written
+to the processing log. For safety, final and report files are
+first written to temporary files and published only after every input pair,
+validation row, and output has completed successfully.
+
+HOW TO RUN
+----------
+Submit the companion SLURM wrapper from a cluster login node:
+
+    sbatch /scratch/adownie/TOPP2/STEPTWO/TOPP2_BSA/run_paired_read_trimming_TOPP2_BSA.slurm
+
+The wrapper calls this script with:
+
+    python3 PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py
+
+For local testing or to run this script directly, from this directory use:
+
+    python3 PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py
+
+For interactive or cluster use, see the companion run_paired_read_trimming
+TOPP2_BSA.slurm file for resource settings and environment-specific submission
+instructions.
