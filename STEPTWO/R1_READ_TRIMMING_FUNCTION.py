@@ -16,22 +16,30 @@ For each R1 record, the program:
    sequence using RapidFuzz/Levenshtein distance. At most three total edits
    (substitutions, insertions, and/or deletions) are accepted. Reads without a
    match are not trimmed; they are preserved in UNFOUND for later inspection.
-3. If the remaining sequence starts with "AAGC" (directional cloning adaptor),
-   removes those four bases.
+3. If the remaining sequence starts with a match to "AAGC" (a directional
+   cloning adaptor candidate) within one edit, removes the matched window.
    Otherwise, prepends the complete "GAATTC" site from the cDNA-native EcoRI
    junction and assigns quality score 0 to those inserted bases.
-4. At the three prime end of the R1 reads, the program removes the first 
-   occurrence of "AAGCTTG" and everything after it, if found.
+4. Searches the remaining read for "AAGCTTGCGG" within one edit and removes
+   the selected match and everything after it. Selection favors the fewest
+   edits, then the earliest start; it is not restricted to the read end.
 5. Writes the trimmed record, preserving the remaining quality scores.
 6. Writes a companion R1 record with the viral coat-protein start segment
    retained before the same trimmed sequence. That embedded segment is matched
    with at most two edits, allowing its start to shift by up to three bases
    because of indels earlier in the constant prefix.
-7. When called by the paired driver, retains up to 32 observed bases
-   immediately after the viral segment as ``junction_probe`` metadata when an
-   ``AAGC`` adaptor candidate was removed. Later reference alignment
-   distinguishes a true adaptor from native cDNA that begins with the same
-   motif.
+
+PAIRED-DRIVER MODE
+------------------
+The paired driver calls `comprehensive_trim_r1_with_paired_mate` rather than
+the standalone 3-prime rule above. It searches for the reverse complement of
+R2's viral constant and clips only if the flanking context agrees with the
+observed R2 sequence: at least 25 matching bases and 90% Levenshtein-based
+identity, using up to 50 bases. Otherwise it retains the candidate and reports
+it as unconfirmed. The 5-prime AAGC match is a provisional candidate, not a
+pair-validated adaptor. The paired output records up to 32 raw bases after the
+matched viral segment as `junction_probe` when this candidate was removed;
+later transcript alignment can help distinguish adaptor from native cDNA.
 
 Outputs are written beside this script:
 - One gzip-compressed *_R1_trim.fastq.gz file for each successfully processed
@@ -50,7 +58,10 @@ Outputs are written beside this script:
 
 The program uses up to 18 worker processes and streams all FASTQ outputs to
 limit per-sample memory use. `threshold` is defined below but is not used by
-the current trimming logic.
+the current trimming logic. Standalone missing inputs produce warnings rather
+than aborting the run. Paths and sample names are specific to the original
+environment and must be configured elsewhere. Biopython and RapidFuzz are
+required.
 """
 
 # `os` handles filesystem paths and creates the output directory.
@@ -129,7 +140,7 @@ ECORI_SITE = "GAATTC"
 # Adaptor expected immediately after the fixed prefix.
 ADAPTOR_PATTERN = "AAGC"
 JUNCTION_PROBE_LENGTH = 32
-# Terminal 3-prime motif removed with everything following it.
+# Standalone mode searches for this motif anywhere after the 5-prime trim.
 THREE_PRIME_MOTIF = "AAGCTTGCGG"
 THREE_PRIME_PAIR_ANCHOR = "AAGCTTGCGGCCGCACTCGAG"
 MIN_PAIRED_BOUNDARY_OVERLAP = 25
@@ -379,8 +390,8 @@ def trim_r1_5prime_adaptor(seq, qual):
 
 
 def trim_r1_3prime_aagcttgcgg(seq, qual):
-    """Remove the earliest approximate terminal motif and later bases."""
-    # The helper searches the read for the earliest motif within one edit.
+    """Remove the best approximate motif match and all subsequent bases."""
+    # The helper favors the fewest edits, then the earliest matching position.
     # A match indicates the beginning of the region to discard; the motif
     # itself is excluded by using its start as the slice end.
     match = find_approximate_motif(seq, THREE_PRIME_MOTIF)
@@ -447,8 +458,9 @@ def comprehensive_trim_r1_with_paired_mate(
 ):
     """Trim R1 and require paired evidence before removing its 3-prime flank.
 
-    A candidate must match the complete viral flank and agree with the
-    reverse-complemented R2 prefix over at least 25 bases at 90% identity.
+    A candidate anchor must match the reverse complement of R2's viral
+    constant within two edits and agree with R2's observed context over at
+    least 25 matching bases at 90% identity.
     Unconfirmed candidates are retained and reported instead of being clipped.
     """
     trimmed = _trim_r1_5prime_adaptor(r1_seq, r1_qual)
@@ -500,6 +512,8 @@ def trim_r1_3prime_with_mate(seq, qual, r2_seq, r2_virus_constant):
     if r2_match is None:
         return seq, qual, "unconfirmed"
 
+    # Compare from the candidate into the putative read-through flank against
+    # the reverse complement of the observed R2 segment ending at its motif.
     start, end, _ = match
     _, r2_end, _ = r2_match
     context_length = min(
@@ -520,7 +534,7 @@ def trim_r1_3prime_with_mate(seq, qual, r2_seq, r2_virus_constant):
 
 
 def paired_context_matches(first, second):
-    """Check that paired boundary context meets the configured overlap limits."""
+    """Require 25 matching bases and 90% Levenshtein identity in the contexts."""
     compared_length = max(len(first), len(second))
     if compared_length == 0:
         return False
@@ -765,23 +779,3 @@ if __name__ == "__main__":
 
     if verbose:
         print(f"Finished processing. Total time: {elapsed_time} seconds")
-
-"""
-Job ID: 39555428
-Compute host: rome112
-Started: Tue Dec  8 13:29:35 EST 2026
-Working directory: /scratch/adownie/TOPP2
-/usr/bin/python3
-Biopython: 1.77
-Completed processing: ACA_TOPP2_SL2_r3_R1.fastq.gz (matched: 706221, unfound: 619)
-Completed processing: CGA_TOPP2_SL1_r3_R1.fastq.gz (matched: 1449204, unfound: 1089)
-Completed processing: CAA_BSA_r2_R1.fastq.gz (matched: 1073175, unfound: 2014)
-Completed processing: AAA_TOPP2_SL2_r1_R1.fastq.gz (matched: 783027, unfound: 517)
-Completed processing: CCG_BSA_r1_R1.fastq.gz (matched: 1099246, unfound: 2193)
-Completed processing: CCA_TOPP2_SL1_r1_R1.fastq.gz (matched: 1157411, unfound: 1550)
-Completed processing: AAG_TOPP2_SL2_r2_R1.fastq.gz (matched: 987625, unfound: 625)
-Completed processing: CGC_TOPP2_SL1_r2_R1.fastq.gz (matched: 1722331, unfound: 1673)
-Completed processing: CAG_BSA_r3_R1.fastq.gz (matched: 2319867, unfound: 3308)
-Finished processing. Total time: 615.74 seconds
-Completed: Tue Dec  8 13:39:51 EST 2026
-"""
