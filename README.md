@@ -6,8 +6,7 @@ biochemically active TYPE ONE PROTEIN PHOSPHATASE 2 (TOPP2), alongside BOVINE SE
 ALBUMIN (BSA) negative controls. The stages demultiplex and trim reads,
 remove read pairs also detected in BSA-selected, negative control samples, 
 reconstruct transcript-supported inserts, and classify candidate TOPP2 client 
-fragments. A sequence match or recurrence is not, by itself, proof of direct 
-binding, protein function, or biological activity.
+fragments.
 
 ## Pipeline at a glance
 
