@@ -9,7 +9,8 @@ is handled independently.
 
 For paired-end analyses, use
 `PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py` instead. This standalone program
-cannot keep its output synchronized with R1 when only one mate passes trimming.
+cannot keep its output synchronized with R1 when only one mate passes trimming,
+and its 3-prime trimming is not validated against R1.
 
 Dependencies:
 - Python standard library (`os`, `gzip`, `csv`, `time`, `concurrent.futures`)
@@ -40,6 +41,16 @@ deliberately conservative for short motifs, but any approximate match can still
 be a false positive; inspect the validation CSVs when evaluating results.
 Sequence alone cannot always distinguish an insertion at a motif boundary from
 ordinary flanking sequence.
+
+PAIRED-DRIVER MODE
+------------------
+The paired driver reuses the 5-prime matcher but makes its own 3-prime
+decision using the reverse complement of the observed R1 constant prefix.
+It requires at least 25 matching bases and 90% Levenshtein-based identity
+before clipping a candidate viral flank. It retains an ambiguous GCTT adaptor
+candidate or, in the EcoRI branch, the matched full site within one edit.
+An unconfirmed boundary remains in the output. These paired rules differ
+from the standalone short-adaptor and five-base EcoRI rules described above.
 
 Outputs are written beside this script:
 - One gzip-compressed *_R2_trim.fastq.gz per successfully processed sample.
@@ -479,24 +490,3 @@ if __name__ == "__main__":
 
     if verbose:
         print(f"Finished processing. Total time: {elapsed_time} seconds")
-
-"""
-Job ID: 39555434
-Compute host: rome112
-Started: Tue Dec  8 13:45:30 EST 2026
-Working directory: /scratch/adownie/TOPP2
-/usr/bin/python3
-Biopython: 1.77
-RapidFuzz: 2.11.1
-Completed processing: CGC_TOPP2_SL1_r2_R2.fastq.gz (5prime_unfound: 12781, 3prime_adaptor: 49624, 3prime_ecori_fallback: 1480206, 3prime_not_found: 181393)
-Completed processing: CCG_BSA_r1_R2.fastq.gz (5prime_unfound: 9765, 3prime_adaptor: 29362, 3prime_ecori_fallback: 638383, 3prime_not_found: 423929)
-Completed processing: CAG_BSA_r3_R2.fastq.gz (5prime_unfound: 15374, 3prime_adaptor: 34347, 3prime_ecori_fallback: 1224870, 3prime_not_found: 1048584)
-Completed processing: AAG_TOPP2_SL2_r2_R2.fastq.gz (5prime_unfound: 6292, 3prime_adaptor: 138983, 3prime_ecori_fallback: 365872, 3prime_not_found: 477103)
-Completed processing: AAA_TOPP2_SL2_r1_R2.fastq.gz (5prime_unfound: 5444, 3prime_adaptor: 201106, 3prime_ecori_fallback: 170068, 3prime_not_found: 406926)
-Completed processing: CGA_TOPP2_SL1_r3_R2.fastq.gz (5prime_unfound: 8762, 3prime_adaptor: 6123, 3prime_ecori_fallback: 1362506, 3prime_not_found: 72902)
-Completed processing: ACA_TOPP2_SL2_r3_R2.fastq.gz (5prime_unfound: 5630, 3prime_adaptor: 54298, 3prime_ecori_fallback: 234948, 3prime_not_found: 411964)
-Completed processing: CCA_TOPP2_SL1_r1_R2.fastq.gz (5prime_unfound: 10599, 3prime_adaptor: 4414, 3prime_ecori_fallback: 1026983, 3prime_not_found: 116965)
-Completed processing: CAA_BSA_r2_R2.fastq.gz (5prime_unfound: 8329, 3prime_adaptor: 21774, 3prime_ecori_fallback: 490003, 3prime_not_found: 555083)
-Finished processing. Total time: 442.57 seconds
-Completed: Tue Dec  8 13:52:56 EST 2026
-"""
