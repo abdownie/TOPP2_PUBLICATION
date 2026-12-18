@@ -1,7 +1,7 @@
 # TOPP2 phage-display sequencing pipeline
 
 This repository contains scripts for processing paired-end Illumina reads from
-two *Arabidopsis thaliana* seed libraries selected with recombinant,
+two *Arabidopsis thaliana* seed, phage display libraries selected with recombinant,
 biochemically active TYPE ONE PROTEIN PHOSPHATASE 2 (TOPP2), alongside bovine
 serum albumin (BSA) negative controls. The stages demultiplex and trim reads,
 remove BSA-like pairs, reconstruct transcript-supported inserts, and classify
