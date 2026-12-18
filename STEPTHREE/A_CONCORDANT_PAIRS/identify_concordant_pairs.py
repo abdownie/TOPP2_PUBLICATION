@@ -7,14 +7,15 @@ This is STEPTHREE Stage A of the TOPP2 analysis. It compares paired-end reads fr
 the BSA-filtered FASTA files with Arabidopsis thaliana transcript sequences.
 The goal is to retain read pairs whose alignments support one compatible
 transcript location, then reconstruct the sequence between the aligned ends
-from the reference transcript. This is done at the nucelotide level for better
-discernment among transcript variants than would be possible with translated 
-amino-acid sequences. This will occur later.
+from the reference transcript. Alignments are performed at the nucleotide level;
+translation is a separate, later stage. Similar transcript isoforms can
+remain indistinguishable, so selection is not proof of transcript identity.
 
 This script encodes an experiment-specific library orientation assumption:
-R1 aligns to the transcript's plus strand and R2 aligns to its minus strand,
-with R1 starting no farther downstream than R2. Confirm that assumption before
-reusing the script for a library prepared with a different orientation.
+R1 aligns to the transcript's plus strand and R2 aligns to its minus strand.
+After the junction correction described below, R1 must start no farther
+downstream than R2. Confirm this assumption before reusing the script for a
+library prepared with a different orientation.
 
 Processing outline
 ==================
@@ -32,30 +33,36 @@ Processing outline
 4. For one sample at a time, assign short query IDs to distinct read
    sequences. A sequence repeated among the sample's read pairs is searched
    once, and its hits are reused for every pair containing that sequence.
-5. Run ``blastn`` against the transcript database. Retain tabular hits meeting
-   both the minimum percent identity and minimum query-coverage thresholds.
-   For each transcript and alignment strand, keep the strongest hit (bit
-   score, then query coverage, then identity).
-6. A pair is concordant when a qualifying R1 plus-strand hit and R2
-   minus-strand hit are found on the same transcript in the expected order.
-   Alternative compatible transcripts are ranked by combined bit score,
-   followed by combined identity and coverage. Overlapping ends are allowed:
-   the order check compares their reference start positions, not whether one
-   alignment ends before the other begins.
-7. Compare a retained raw post-virus junction probe with the selected
-   transcript. This distinguishes a true `AAGC` adaptor from a native cDNA
-   that starts with the same bases. At least 16 probe bases and 12 aligned
-   bases are required. The better hypothesis must have at most 10% edit error
-   and beat the alternative by at least 5 percentage points. Otherwise mark
-   the record `viral_adaptor=ambiguous`; do not guess.
-8. Reconstruct the insert using the corrected transcript interval spanning
-   both alignments. This fills any gap and avoids copying read sequencing
-   errors into the reconstructed segment. Prefix the transcript with the
-   complete 20-nt viral leader, whose final `GAATTC` is the shared EcoRI
-   junction site, and add `AAGC` only when the adaptor is resolved as present.
-   Do not add a second EcoRI site to the joined fusion. The header records
-   `viral_adaptor=present`, `absent`, or `ambiguous`. Later stages preserve
-   ambiguous records but exclude them from frame classification.
+5. Run ``blastn`` against the transcript database (E-value 1e-10, DUST enabled,
+   at most 1,000 targets and one HSP per query/target). Retain reported hits
+   meeting both the minimum percent identity and minimum query-coverage
+   thresholds. Coverage is the aligned query-coordinate span divided by query
+   length, not a combined coverage of multiple HSPs. For each transcript and
+   alignment strand, keep the strongest hit (bit score, then query coverage,
+   then identity). Other positions on that transcript/strand are not tested.
+6. Candidate pairs require an R1 plus-strand and R2 minus-strand hit on the
+   same transcript. Their starts must be ordered, allowing a provisional
+   four-base R1 shift when a junction candidate exists. Rank candidates by
+   combined bit score, then combined identity and coverage; after junction
+   classification, reject the selected pair if its corrected starts are
+   incompatible. Overlapping alignments are allowed. The code does not try
+   the next-ranked transcript if the selected candidate fails that final check.
+7. A probe of ``none`` is classified as adaptor absent without a reference
+   comparison. For other probes, compare the selected transcript under two
+   hypotheses: the first four probe bases are an AAGC adaptor, or they are
+   native transcript bases removed during trimming. The probe must start with
+   exact ``AAGC`` and contain at least 16 bases; each usable comparison needs
+   at least 12 bases. A hypothesis is accepted at at most 10% Levenshtein
+   error if the alternative is unavailable or has at least 5 percentage
+   points more error. Otherwise the status is ``ambiguous``.
+8. Use the corrected transcript interval spanning both alignments to construct
+   the insert. This fills gaps from the reference, not from observed reads,
+   and does not preserve read variants or unaligned read ends. Prefix the
+   interval with the 20-nt viral leader, whose final ``GAATTC`` is the shared
+   EcoRI junction, and add ``AAGC`` only for status ``present``. For an
+   ambiguous candidate, no adaptor is added and the interval is extended four
+   bases upstream if possible; this is a provisional representation, not a
+   resolved junction. The header records ``viral_adaptor`` for later review.
 
 Inputs and defaults
 ===================
@@ -106,8 +113,18 @@ by BSA filtering. Existing BSA-filtered files without this field must be
 regenerated from paired trimming onward. Internally, BLAST's 1-based inclusive subject
 coordinates are converted to 0-based, half-open Python slice coordinates.
 
-Output files with the same sample names are replaced on each run. The
-reference database is rebuilt in either case.
+Stage B preserves ambiguous records and Stage C translates them; neither
+resolves their junction. Interpret such translated sequences with caution.
+The later nucleotide-consensus script rejects ambiguous adaptor status during
+its own classification. A reference-derived reconstruction is a model of the
+selected transcript interval, not an independently observed full insert.
+BLAST target/HSP limits, repeat matches, the single-best-hit selection, and
+the required library orientation can affect which pairs are retained.
+
+The transcriptome, one sample's pairs, unique sequences, and parsed hits are
+held in memory. Sample FASTA and CSV outputs are written directly to final
+paths and can be partial if processing fails; existing files are overwritten.
+The reference database is rebuilt on every run.
 """
 
 import argparse
@@ -337,7 +354,11 @@ def _edit_distance(first, second):
 
 
 def _probe_error_rate(probe, transcript, transcript_start):
-    """Compare a probe with its expected transcript position."""
+    """Compare available probe/reference bases with normalized edit distance.
+
+    The comparison is truncated at the transcript end; fewer than 12
+    available bases makes this hypothesis unavailable rather than a mismatch.
+    """
     if transcript_start < 0:
         return None
     compared_length = min(len(probe), len(transcript) - transcript_start)
@@ -350,9 +371,11 @@ def _probe_error_rate(probe, transcript, transcript_start):
 def classify_adaptor_junction(junction_probe, transcript, r1_subject_start):
     """Classify a candidate adaptor using two transcript-alignment hypotheses.
 
-    At least 16 probe bases and 12 aligned bases are required. One hypothesis
-    must have at most 10% edit error and beat the other by at least 5 percentage
-    points; otherwise the boundary remains ambiguous and is quarantined later.
+    A ``none`` probe is treated as absent without a comparison. For other
+    probes, at least 16 probe bases and 12 compared bases are required. One
+    hypothesis must have at most 10% edit error and beat the other by at least
+    5 percentage points if both can be evaluated; otherwise the result is
+    ambiguous.
     """
     if junction_probe.lower() == "none":
         return "absent", 0
@@ -362,6 +385,9 @@ def classify_adaptor_junction(junction_probe, transcript, r1_subject_start):
     ):
         return "ambiguous", -4 if r1_subject_start >= 4 else 0
 
+    # Present: the transcript begins after the four candidate adaptor bases.
+    # Absent: those four bases belong to the transcript immediately upstream
+    # of the trimmed R1 alignment and should be restored to the interval.
     adaptor_rate = _probe_error_rate(
         junction_probe[4:], transcript, r1_subject_start
     )
@@ -408,6 +434,8 @@ def find_concordant_transcript(
         if r1_strand != "plus" or r2_hit is None:
             continue
         # This is an ordering rule, not a minimum-distance or non-overlap rule.
+        # A provisional shift allows a native four-base junction to be
+        # restored before enforcing the final pair order below.
         start_tolerance = 4 if junction_has_adaptor_candidate else 0
         if r1_hit.subject_start > r2_hit.subject_start + start_tolerance:
             continue
@@ -427,6 +455,8 @@ def find_concordant_transcript(
 
     # Rank alternative compatible transcripts by combined bit score; break
     # ties using combined identity and then combined query coverage.
+    # Junction classification happens only after this ranking, so it cannot
+    # influence which transcript wins among the candidate alignments.
     _, r1_hit, r2_hit = max(
         candidates,
         key=lambda candidate: (
@@ -440,10 +470,12 @@ def find_concordant_transcript(
         junction_probe, transcripts[transcript_id], r1_hit.subject_start
     )
     corrected_r1_start = r1_hit.subject_start + r1_start_adjustment
+    # The provisional tolerance above is not sufficient on its own: require
+    # valid ordering after the selected junction adjustment has been applied.
     if corrected_r1_start > r2_hit.subject_start:
         return None, "", "incompatible_orientation_or_order", adaptor_status
-    # A native cDNA AAGC falsely removed as a candidate adaptor is restored by
-    # extending the transcript interval four bases upstream.
+    # Restore four upstream reference bases for a native candidate, or
+    # provisionally for an ambiguous candidate when the coordinates allow it.
     start = min(
         corrected_r1_start,
         r2_hit.subject_start,
@@ -624,6 +656,7 @@ def process_sample(
 
     # BLAST output can be large. Keep the query FASTA and raw hit table
     # temporary, retaining only parsed hits needed for pair-level decisions.
+    # BLAST's target and HSP limits apply before the Python thresholds.
     with tempfile.TemporaryDirectory(prefix=f"{sample_name}_") as temporary_dir:
         blast_path = Path(temporary_dir) / "hits.tsv"
         run_blast(transcript_db, query_ids, blast_path, blast_threads)
