@@ -63,14 +63,19 @@ The key principle is to make every decision at the read-pair level:
    the Illumina CASAVA mate field.
 3. If a record count differs or if the normalized R1/R2 identifiers do not
    match, processing stops with an error instead of publishing misaligned files.
-4. The R1 function tries the required R1 trimming rules and checks any
-   candidate 3-prime boundary against up to 50 reverse-complemented R2 bases
-   ending at R2's matched 5-prime viral constant.
-5. Before removing either 3-prime viral flank, compare the candidate boundary
-   with the reverse-complemented sequence from the paired read. Require at
-   at least 25 aligned bases at 90% identity. R2's available opposite-read
-   constant-prefix context is compared, up to 47 bases. Unconfirmed candidates
-   are retained and reported rather than removed.
+4. R1's required constant prefix and embedded viral segment and R2's required
+   5-prime viral constant are matched with bounded edit distance. The R1
+   junction is also tested for an approximate AAGC adaptor candidate; otherwise
+   an EcoRI site is added to the trimmed R1 with Phred scores of zero.
+5. Short inserts can cause reads to extend into the opposite flank. Before
+   clipping a candidate 3-prime viral flank, compare it with reverse-complemented
+   sequence from the other mate. R1 compares up to 50 bases ending at R2's
+   matched viral constant; R2 compares the observed R1 constant prefix.
+   The Levenshtein-based comparison requires at least 25 matching bases and
+   90% identity, calculated as (longer context length - edit distance) /
+   longer context length. Insufficient or conflicting evidence leaves the
+   candidate untrimmed. This confirms sequence consistency, not the biological
+   identity of an ambiguous adaptor.
 6. If both mates pass their required 5-prime matches, both trimmed sequences
    and their quality scores are
    written to the normal trimmed output files.
@@ -86,10 +91,12 @@ R2 THREE-PRIME BEHAVIOR
 3-prime trimming is pair-validated against the opposite read's viral flank.
 When the overlap evidence is incomplete or conflicting, the candidate flank
 is retained and the validation CSV/log report it as unconfirmed. Lack of a
-3-prime marker does not quarantine an otherwise valid pair. A confirmed EcoRI
-boundary retains all six `GAATTC` bases. A `GCTT` immediately before it is
+3-prime marker does not quarantine an otherwise valid pair. At a confirmed
+EcoRI boundary, the matched site is retained, allowing one edit relative to
+`GAATTC`. A near-match to `GCTT` immediately before the confirmed flank is
 retained and reported as an adaptor candidate because it may instead be native
-cDNA.
+cDNA. The 5-prime AAGC candidate is removed provisionally, not validated by
+the opposite mate; the junction probe enables later reference-based assessment.
 
 OUTPUTS
 -------
@@ -115,9 +122,19 @@ the trimmed sequence.
 
 The validation CSV contains only the first 100 input pairs. Counts for every
 pair, including pair-confirmed and unconfirmed 3-prime boundaries, are written
-to the processing log. For safety, final and report files are
-first written to temporary files and published only after every input pair,
-validation row, and output has completed successfully.
+to the processing log. Counts for each mate's 3-prime status are accumulated
+when that mate succeeds, even if its partner later causes the pair to be
+quarantined. Each sample's FASTQs and CSV are first written to temporary files
+and then replaced individually after successful processing; replacement of the
+whole set is not atomic.
+
+CONFIGURATION AND LIMITATIONS
+-----------------------------
+The hard-coded paths, sample list, and worker count must be adapted to another
+environment. Python, Biopython, and RapidFuzz are required. The sequence and
+quality scores are trimmed together; neither motif matches nor pair agreement
+establish transcript identity. See the downstream reference-alignment stage
+for classification of ambiguous junctions.
 
 HOW TO RUN
 ----------
@@ -225,7 +242,12 @@ def record_with_sequence(record, sequence, qualities, description=None):
 
 
 def trim_r2_three_prime_with_pair(r2_seq, r2_qual, r1_seq):
-    """Trim an R2 viral flank only when it matches the R1 constant prefix."""
+    """Trim an R2 viral flank only when it matches the R1 constant prefix.
+
+    The standalone R2 marker search supplies a status hint, not the clipping
+    boundary. The actual boundary is anchored to the reverse complement of
+    the observed R1 prefix and validated over the available paired context.
+    """
     five_prime_result = r2_trimming.trim_r2_5prime_virus(r2_seq, r2_qual)
     if five_prime_result is None:
         return None
@@ -244,6 +266,8 @@ def trim_r2_three_prime_with_pair(r2_seq, r2_qual, r1_seq):
         status = "not_found" if independent_status == "not_found" else "unconfirmed"
         return sequence, qualities, status
 
+    # Use the observed R1 sequence, including tolerated edits, rather than a
+    # perfect reference when checking the opposite read.
     constant_start, constant_end, _ = constant_match
     observed_constant = r1_seq[constant_start:constant_end]
     if len(observed_constant) < r1_trimming.MIN_PAIRED_BOUNDARY_OVERLAP:
@@ -287,6 +311,8 @@ def trim_r2_three_prime_with_pair(r2_seq, r2_qual, r1_seq):
             "paired_adaptor_candidate",
         )
 
+    # Without a GCTT candidate, require the EcoRI site at the validated
+    # boundary; retain the matched site and its observed quality scores.
     site_window_end = min(
         len(sequence),
         anchor_start + len(r1_trimming.ECORI_SITE) + 1,
@@ -450,6 +476,8 @@ def process_sample(sample):
                 r1_qualities = r1_record.letter_annotations["phred_quality"]
                 r2_qualities = r2_record.letter_annotations["phred_quality"]
 
+                # Both decisions use the original mates: trimming one read
+                # must not erase the opposite-flank evidence for the other.
                 r1_result = r1_trimming.comprehensive_trim_r1_with_paired_mate(
                     r1_before,
                     r1_qualities,
@@ -636,61 +664,4 @@ Completed CAG_BSA_r3: input_pairs=2323175, paired_trimmed=2304775, paired_unfoun
 Finished paired trimming. Total time: 1194.77 seconds
 Completed: Tue Dec 15 17:14:39 EST 2026
 
-Job ID: 39617814
-Compute host: rome048
-Started: Tue Dec 15 16:10:22 EST 2026
-Working directory: /scratch/adownie/TOPP2
-/usr/bin/python3
-Biopython: 1.77
-RapidFuzz: 2.11.1
-Completed ACA_TOPP2_SL2_r3: input_pairs=706840, paired_trimmed=700684, paired_unfound=6156, r1_unfound=619, r2_unfound=5630, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=293762, r1_three_prime_not_found=412459, r2_three_prime_adaptor=46582, r2_three_prime_ecori_fallback=238368, r2_three_prime_unconfirmed=12164, r2_three_prime_not_found=404096
-Completed AAA_TOPP2_SL2_r1: input_pairs=783544, paired_trimmed=777672, paired_unfound=5872, r1_unfound=517, r2_unfound=5444, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=373664, r1_three_prime_not_found=409363, r2_three_prime_adaptor=188341, r2_three_prime_ecori_fallback=172061, r2_three_prime_unconfirmed=16147, r2_three_prime_not_found=401551
-Completed AAG_TOPP2_SL2_r2: input_pairs=988250, paired_trimmed=981447, paired_unfound=6803, r1_unfound=625, r2_unfound=6292, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=504641, r1_three_prime_not_found=482984, r2_three_prime_adaptor=128140, r2_three_prime_ecori_fallback=368757, r2_three_prime_unconfirmed=16724, r2_three_prime_not_found=468337
-Completed CAA_BSA_r2: input_pairs=1075189, paired_trimmed=1065857, paired_unfound=9332, r1_unfound=2014, r2_unfound=8329, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=511770, r1_three_prime_not_found=561405, r2_three_prime_adaptor=18827, r2_three_prime_ecori_fallback=494181, r2_three_prime_unconfirmed=9305, r2_three_prime_not_found=544547
-Completed CGA_TOPP2_SL1_r3: input_pairs=1450293, paired_trimmed=1440616, paired_unfound=9677, r1_unfound=1089, r2_unfound=8762, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=1387042, r1_three_prime_not_found=62162, r2_three_prime_adaptor=5215, r2_three_prime_ecori_fallback=1369826, r2_three_prime_unconfirmed=5061, r2_three_prime_not_found=61429
-Completed CCG_BSA_r1: input_pairs=1101439, paired_trimmed=1090359, paired_unfound=11080, r1_unfound=2193, r2_unfound=9765, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=684832, r1_three_prime_not_found=414414, r2_three_prime_adaptor=23212, r2_three_prime_ecori_fallback=647301, r2_three_prime_unconfirmed=11748, r2_three_prime_not_found=409413
-Completed CGC_TOPP2_SL1_r2: input_pairs=1724004, paired_trimmed=1709819, paired_unfound=14185, r1_unfound=1673, r2_unfound=12781, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=1550476, r1_three_prime_not_found=171855, r2_three_prime_adaptor=45961, r2_three_prime_ecori_fallback=1488837, r2_three_prime_unconfirmed=9676, r2_three_prime_not_found=166749
-Completed CCA_TOPP2_SL1_r1: input_pairs=1158961, paired_trimmed=1147007, paired_unfound=11954, r1_unfound=1550, r2_unfound=10599, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=1046409, r1_three_prime_not_found=111002, r2_three_prime_adaptor=3155, r2_three_prime_ecori_fallback=1033806, r2_three_prime_unconfirmed=6027, r2_three_prime_not_found=105374
-Completed CAG_BSA_r3: input_pairs=2323175, paired_trimmed=2304775, paired_unfound=18400, r1_unfound=3308, r2_unfound=15374, r1_three_prime_pair_confirmed=0, r1_three_prime_unconfirmed=1281723, r1_three_prime_not_found=1038144, r2_three_prime_adaptor=28744, r2_three_prime_ecori_fallback=1234776, r2_three_prime_unconfirmed=11743, r2_three_prime_not_found=1032538
-Finished paired trimming. Total time: 1339.42 seconds
-Completed: Tue Dec 15 16:32:45 EST 2026
-
-Job ID: 39581355
-Compute host: rome115
-Started: Fri Dec 11 17:49:59 EST 2026
-Working directory: /scratch/adownie/TOPP2
-/usr/bin/python3
-Biopython: 1.77
-RapidFuzz: 2.11.1
-Completed ACA_TOPP2_SL2_r3: input_pairs=706840, paired_trimmed=700684, paired_unfound=6156, r1_unfound=619, r2_unfound=5630, r2_three_prime_adaptor=54298, r2_three_prime_ecori_fallback=234948, r2_three_prime_not_found=411964
-Completed CCA_TOPP2_SL1_r1: input_pairs=1158961, paired_trimmed=1147007, paired_unfound=11954, r1_unfound=1550, r2_unfound=10599, r2_three_prime_adaptor=4414, r2_three_prime_ecori_fallback=1026983, r2_three_prime_not_found=116965
-Completed AAA_TOPP2_SL2_r1: input_pairs=783544, paired_trimmed=777672, paired_unfound=5872, r1_unfound=517, r2_unfound=5444, r2_three_prime_adaptor=201106, r2_three_prime_ecori_fallback=170068, r2_three_prime_not_found=406926
-Completed CCG_BSA_r1: input_pairs=1101439, paired_trimmed=1090359, paired_unfound=11080, r1_unfound=2193, r2_unfound=9765, r2_three_prime_adaptor=29362, r2_three_prime_ecori_fallback=638383, r2_three_prime_not_found=423929
-Completed CGA_TOPP2_SL1_r3: input_pairs=1450293, paired_trimmed=1440616, paired_unfound=9677, r1_unfound=1089, r2_unfound=8762, r2_three_prime_adaptor=6123, r2_three_prime_ecori_fallback=1362506, r2_three_prime_not_found=72902
-Completed CAA_BSA_r2: input_pairs=1075189, paired_trimmed=1065857, paired_unfound=9332, r1_unfound=2014, r2_unfound=8329, r2_three_prime_adaptor=21774, r2_three_prime_ecori_fallback=490003, r2_three_prime_not_found=555083
-Completed CAG_BSA_r3: input_pairs=2323175, paired_trimmed=2304775, paired_unfound=18400, r1_unfound=3308, r2_unfound=15374, r2_three_prime_adaptor=34347, r2_three_prime_ecori_fallback=1224870, r2_three_prime_not_found=1048584
-Completed CGC_TOPP2_SL1_r2: input_pairs=1724004, paired_trimmed=1709819, paired_unfound=14185, r1_unfound=1673, r2_unfound=12781, r2_three_prime_adaptor=49624, r2_three_prime_ecori_fallback=1480206, r2_three_prime_not_found=181393
-Completed AAG_TOPP2_SL2_r2: input_pairs=988250, paired_trimmed=981447, paired_unfound=6803, r1_unfound=625, r2_unfound=6292, r2_three_prime_adaptor=138983, r2_three_prime_ecori_fallback=365872, r2_three_prime_not_found=477103
-Finished paired trimming. Total time: 1053.82 seconds
-Completed: Fri Dec 11 18:07:35 EST 2026
-
-
-Job ID: 39555559
-Compute host: rome003
-Started: Tue Dec  8 16:22:39 EST 2026
-Working directory: /scratch/adownie/TOPP2
-/usr/bin/python3
-Biopython: 1.77
-RapidFuzz: 2.11.1
-Completed CCA_TOPP2_SL1_r1: input_pairs=1158961, paired_trimmed=1147007, paired_unfound=11954, r1_unfound=1550, r2_unfound=10599, r2_three_prime_adaptor=4414, r2_three_prime_ecori_fallback=1026983, r2_three_prime_not_found=116965
-Completed ACA_TOPP2_SL2_r3: input_pairs=706840, paired_trimmed=700684, paired_unfound=6156, r1_unfound=619, r2_unfound=5630, r2_three_prime_adaptor=54298, r2_three_prime_ecori_fallback=234948, r2_three_prime_not_found=411964
-Completed CAA_BSA_r2: input_pairs=1075189, paired_trimmed=1065857, paired_unfound=9332, r1_unfound=2014, r2_unfound=8329, r2_three_prime_adaptor=21774, r2_three_prime_ecori_fallback=490003, r2_three_prime_not_found=555083
-Completed AAA_TOPP2_SL2_r1: input_pairs=783544, paired_trimmed=777672, paired_unfound=5872, r1_unfound=517, r2_unfound=5444, r2_three_prime_adaptor=201106, r2_three_prime_ecori_fallback=170068, r2_three_prime_not_found=406926
-Completed AAG_TOPP2_SL2_r2: input_pairs=988250, paired_trimmed=981447, paired_unfound=6803, r1_unfound=625, r2_unfound=6292, r2_three_prime_adaptor=138983, r2_three_prime_ecori_fallback=365872, r2_three_prime_not_found=477103
-Completed CGA_TOPP2_SL1_r3: input_pairs=1450293, paired_trimmed=1440616, paired_unfound=9677, r1_unfound=1089, r2_unfound=8762, r2_three_prime_adaptor=6123, r2_three_prime_ecori_fallback=1362506, r2_three_prime_not_found=72902
-Completed CAG_BSA_r3: input_pairs=2323175, paired_trimmed=2304775, paired_unfound=18400, r1_unfound=3308, r2_unfound=15374, r2_three_prime_adaptor=34347, r2_three_prime_ecori_fallback=1224870, r2_three_prime_not_found=1048584
-Completed CGC_TOPP2_SL1_r2: input_pairs=1724004, paired_trimmed=1709819, paired_unfound=14185, r1_unfound=1673, r2_unfound=12781, r2_three_prime_adaptor=49624, r2_three_prime_ecori_fallback=1480206, r2_three_prime_not_found=181393
-Completed CCG_BSA_r1: input_pairs=1101439, paired_trimmed=1090359, paired_unfound=11080, r1_unfound=2193, r2_unfound=9765, r2_three_prime_adaptor=29362, r2_three_prime_ecori_fallback=638383, r2_three_prime_not_found=423929
-Finished paired trimming. Total time: 908.21 seconds
-Completed: Tue Dec  8 16:37:49 EST 2026
 """
