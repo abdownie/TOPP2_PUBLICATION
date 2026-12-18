@@ -161,7 +161,7 @@ repository layout:
 - The STEP TWO paired driver imports modules from
   `A_R1_READ_TRIMMING_FUNCTION_TOPP2_BSA/` and
   `A_R2_READ_TRIMMING_FUNCTION_TOPP2_BSA/`, but the checked-in STEP TWO
-directory currently contains the standalone R1/R2 modules at its top level
+  directory currently contains the standalone R1/R2 modules at its top level
   rather than those import-package directories.
 - STEP THREE's translation script and STEP FOUR's default query directory
   point to environment-specific locations that do not match the preceding
