@@ -3,27 +3,29 @@
 
 Purpose
 =======
-This is the 3' UTR-removal stage for concordant cDNA records produced by the
-preceding concordant-pair workflow. Its goal is to retain the viral leader and
-the transcript-derived portion through a verified stop codon, removing only
-the downstream 3' UTR when the input record actually spans that boundary.
-Every input record is written to the output: records that cannot be safely
-trimmed are preserved unchanged and the reason is recorded in a CSV audit
-report.
+This is the 3' UTR-removal stage for reference-reconstructed cDNA records
+produced by the preceding concordant-pair workflow. Its goal is to retain the
+viral leader and the transcript-derived portion through a candidate stop codon,
+removing only the downstream 3' UTR when the input record spans that boundary.
+On successful processing every input record is written to the output: records
+that cannot be safely trimmed are preserved unchanged and the reason is
+recorded in a CSV audit report.
 
 Processing overview
 ===================
 For each matching input FASTA, the program:
 
 1. Loads the cDNA transcript FASTA and the 3' UTR FASTA into memory, keyed by
-   FASTA record ID. The two references must be from the same annotation
-   release; the defaults in this script are the paired Araport11 files dated
-   20240409.
+   FASTA record ID. Duplicate IDs and empty UTR records are errors. The two
+   references must be from the same annotation release; the defaults in this
+   script are the paired Araport11 files dated 20240409.
 2. Finds a candidate boundary for each transcript. The reference 3' UTR must
    match the exact suffix of that transcript, and the three bases immediately
    before the suffix must be a canonical DNA stop codon (``TAA``, ``TAG``, or
-   ``TGA``). UTR sequences are assumed to already be in transcript orientation;
-   this program does not reverse-complement or approximately align them.
+   ``TGA``). This verifies a triplet next to the annotated UTR, not an
+   annotated coding frame or its relationship to the viral fusion frame.
+   UTR sequences are assumed to already be in transcript orientation; this
+   program does not reverse-complement or approximately align them.
 3. Checks every concordant record against its transcript ID, annotated
    interval, and ``viral_adaptor`` status. The sequence must contain the
    20-nt viral leader, plus ``AAGC`` only when the status is ``present``; the
@@ -54,8 +56,10 @@ adaptor status, for example::
     read_001 transcript=AT1G00010.1 interval=25-180 viral_adaptor=present
 
 The status must be ``present``, ``absent``, or ``ambiguous``. Ambiguous
-records are preserved with the 20-nt viral prefix and their reference interval;
-the consensus stage quarantines them before frame classification. The
+records are processed using the 20-nt viral prefix without an added adaptor;
+their UTR can still be trimmed and their ambiguous status is retained.
+The later translation stage translates them without resolving their frame;
+the nucleotide-consensus stage rejects ambiguous junctions. The
 transcript ID must match a record ID in the cDNA reference. Missing or
 malformed metadata, an unknown transcript, a missing viral prefix, or a
 sequence/coordinate mismatch is treated as an input error.
@@ -89,6 +93,8 @@ added to the description.
 The output FASTA is gzip-compressed even when a plain-text FASTA is supplied
 as input. The output filename is based on the input filename; use ``.fasta.gz``
 inputs if you want the output suffix to explicitly indicate compression.
+The report suffix replacement likewise assumes ``.fasta.gz``; a plain
+``.fasta`` input yields a report name ending in ``.fasta`` rather than ``.csv``.
 
 The CSV has one row per input record:
 
@@ -118,8 +124,9 @@ The current ``Reason`` values are:
   expected stop codon at the annotated position.
 
 The script does not protect existing output files from being overwritten.
-Choose an output directory accordingly, especially when rerunning it outside
-the accompanying Slurm wrapper.
+The FASTA is first written to a temporary file and replaced after successful
+processing; the CSV is written directly and may be partial after an error.
+Choose an output directory accordingly.
 """
 
 import argparse
@@ -284,8 +291,8 @@ def trim_record(record, transcripts, boundaries):
     that the record's sequence and coordinates agree before any slicing occurs.
     """
     sequence = str(record.seq).upper()
-    # Stage A prepends this viral segment; its first base is the translation
-    # start and the remainder of the record must be transcript sequence.
+    # Stage A prepends this viral segment. Depending on the metadata, AAGC may
+    # follow it before the reference-derived transcript sequence begins.
     if not sequence.startswith(VIRUS_TRANSLATION_START):
         raise ValueError(
             f"Viral translation-start sequence is missing from FASTA record {record.id}"
@@ -297,6 +304,8 @@ def trim_record(record, transcripts, boundaries):
             f"Transcript {transcript_id} from FASTA record {record.id} "
             "is absent from the Araport11 transcriptome"
         )
+    # Ambiguous junctions use the same physical prefix as absent junctions;
+    # their distinct metadata remains available to downstream analyses.
     leader = VIRUS_TRANSLATION_START
     if adaptor_status == "present":
         leader += "AAGC"
@@ -336,9 +345,9 @@ def trim_record(record, transcripts, boundaries):
             "3UTR_present_but_stop_codon_not_in_read",
         )
 
-    # Number of transcript bases from this read's start through the stop
-    # codon's final base. In half-open coordinates, boundary is also the end
-    # position immediately after the stop codon.
+    # Number of transcript bases from this reconstructed interval's start
+    # through the reference stop. The stop's position alone does not establish
+    # that it is in frame with the viral translation start.
     retained_length = boundary - start
     if retained_length < 3:
         # The record contains less than a full triplet before the UTR boundary.
@@ -449,8 +458,10 @@ def process_file(input_path, output_dir, transcripts, boundaries):
                     # cover it; Stop_Codon_Present records that distinction.
                     stop_codon = transcripts[transcript_id][boundary - 3:boundary]
                     stop_interval = f"{boundary - 2}-{boundary}"
+                    # The verified reference stop can be reported even when
+                    # the reconstructed interval does not contain it.
                     # start/end are 0-based half-open; the stop is present only
-                    # if the read spans all three transcript coordinates.
+                    # if the interval spans all three transcript coordinates.
                     stop_present = (
                         "yes"
                         if start <= boundary - 3 and end >= boundary
