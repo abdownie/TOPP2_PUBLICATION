@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Translate 3'UTR-processed concordant cDNAs from the viral coat-protein ATG.
 
-Educational overview
---------------------
+Purpose and input
+-----------------
 Input:
     FASTA files named ``trimmed_3utr_concordant_*.fasta*`` from the preceding
     B_REMOVE_3UTR stage. Each record is expected to start with the known viral
-    coat-protein translation-start sequence and may carry transcript metadata
-    in its FASTA description.
+    coat-protein translation-start sequence. These nucleotide sequences are
+    reconstructed from the chosen reference transcript, not assembled directly
+    from the reads. Transcript metadata may be carried in the description.
 
 For each record, this program:
 1. Verifies that the viral sequence, beginning with the coat-protein ATG, is
@@ -18,8 +19,9 @@ For each record, this program:
    If there is no stop, translation continues through the last complete
    triplet; a leftover one or two nucleotides cannot encode an amino acid and
    are recorded in the CSV instead of being padded.
-3. Writes the amino-acid FASTA and a CSV audit report in this folder's
-   ``RESULTS`` subdirectory.
+3. Writes one amino-acid FASTA record per input and a CSV audit row. The
+   original FASTA description is retained; transcript and interval fields are
+   copied to the report if present but are not independently validated.
 
 The viral prefix is 20 nucleotides long, not a multiple of three. That length
 is intentional for the construct: translation still begins at its first
@@ -27,10 +29,29 @@ is intentional for the construct: translation still begins at its first
 Arabidopsis cDNA. Do not trim or pad that prefix here, since doing so would
 change the fusion reading frame.
 
-This stage translates sequences; it does not decide whether a protein is
-biologically valid or filter out-of-frame fusions. Later stages can use the
-stop-codon, compare the amino acid sequence with the true Arabidopsis thaliana 
-proteome, and the length information in the report to make those decisions.
+This stage translates sequences; it does not test whether a fusion is in the
+native transcript's coding frame or biologically valid. In particular,
+``viral_adaptor=ambiguous`` records are translated as supplied, not excluded or
+resolved. A stop annotated by Stage B need not be in the viral translation
+frame, so the first translated stop can differ or be absent.
+
+Outputs and execution
+---------------------
+Python 3 and Biopython are required. Defaults are derived from the project
+layout; ``--input-dir`` and ``--output-dir`` override them. Run
+``python3 translate_hits.py --help`` for options. For a gzip input named
+``trimmed_3utr_concordant_<sample>.fasta.gz``, the outputs are
+``translated_trimmed_3utr_concordant_<sample>.faa.gz`` and
+``translation_report_trimmed_3utr_concordant_<sample>.csv``. Plain FASTA is
+also accepted, but filename suffix replacement assumes ``.fasta.gz``; output
+proteins are gzip-compressed regardless of their resulting filename.
+
+The report includes nucleotide length, protein length (including ``*`` when
+present), the first in-frame stop and its 1-based amino-acid position, and
+the final zero to two bases after the last complete input codon. Those trailing
+bases are reported even when translation stopped earlier. They do not describe
+all sequence downstream of an early stop. Existing outputs are replaced;
+temporary files are promoted separately, not as an atomic FASTA/CSV pair.
 """
 
 import argparse
@@ -96,8 +117,8 @@ def translate_record(record):
     complete_length = len(sequence) - (len(sequence) % 3)
     complete_sequence = sequence[:complete_length]
 
-    # to_stop=False lets us inspect the translated string for the first stop
-    # ourselves and keep that stop explicitly as '*'.
+    # Translate in the viral frame, then retain the first stop as '*'. The
+    # Stage B annotated stop may be in a different frame and is not consulted.
     protein = str(Seq(complete_sequence).translate(table=1, to_stop=False))
     stop_index = protein.find("*")
     stop_codon = ""
@@ -107,7 +128,8 @@ def translate_record(record):
         stop_codon = complete_sequence[stop_index * 3:stop_index * 3 + 3]
         # Report a human-friendly, one-based amino-acid position.
         stop_position = stop_index + 1
-        # Translation ends at the first stop, but retains it in the output.
+        # Downstream codons are not part of the output even if Stage B kept
+        # them; the first in-frame stop itself remains visible as '*'.
         protein = protein[:stop_index + 1]
 
     # These are bases left over after the final complete codon. If a stop was
@@ -168,8 +190,8 @@ def process_file(input_path, output_dir):
                     description=record.description,
                 )
                 SeqIO.write(protein_record, protein_handle, "fasta")
-                # Empty stop or trailing-base fields mean no such event was
-                # observed for that record.
+                # Protein length includes '*' if present. Trailing bases refer
+                # to the entire input length, even after an earlier stop.
                 report.writerow(
                     [
                         record.id,
