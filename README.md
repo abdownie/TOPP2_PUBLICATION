@@ -36,10 +36,10 @@ barcode from positions 3–5 and compares the fixed 23-base window immediately
 after the assumed five-base prefix with the expected motif. A barcode must
 match exactly and the motif may differ by at most three Levenshtein edits.
 R2 is passed through unchanged with its R1 mate. The nine barcodes represent
-three replicates from each of the two seed libraries and three BSA-control
-replicates. Pairs with a short R1, unknown barcode, incomplete motif window,
-or motif outside the allowed distance are written together to unassigned
-files; they are not discarded.
+three TOPP2-selected replicates from each of the two seed libraries and three
+BSA-control-selected replicates. Pairs with a short R1, unknown barcode, 
+incomplete motif window, or motif outside the allowed distance are written 
+together to unassigned files; they are not discarded.
 
 Outputs are written under `STEPONE/TOPP2_BSA_demultiplexed/`: paired compressed
 R1/R2 FASTQs for each barcode, `unassigned_R1.fastq.gz` and
