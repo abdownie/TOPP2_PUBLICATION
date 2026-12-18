@@ -2,94 +2,100 @@
 """
 Classify TOPP2 nucleotide fusions and report client-protein fragment support.
 
-Front-end narrative
--------------------
-This script starts with the Araport11 *nucleotide* BLASTn matches produced in
-STEPFOUR.  It deliberately does not begin from BLASTp: protein alignment with 
-the Arabidopsis proteome would not be able to distinguish a 5'UTR stop, the 
-viral reading frame would not be present to ensure no shifts occurred, or the
-exact Arabidopsis CDS entry point.
+Purpose and interpretation
+--------------------------
+This STEP FIVE script evaluates nucleotide fusions from STEP FOUR against
+transcript and coding-sequence (CDS) references. Working in nucleotides lets
+it compare the frame initiated at the viral ATG with the reference CDS frame
+and check for a stop before entry into the CDS. It does not prove expression,
+protein function, or direct physical interaction.
 
-How client recurrence differs from the predecessor
---------------------------------------------------
-The previous version used the translated fragment (``Masked_CDS_Protein``)
-as its recurrence key. That asks whether the exact same peptide fragment
-appears in multiple samples; it does not ask whether multiple fragments map to
-the same complete client CDS. As a result, different fragments from one client
-could not add support together, while an identical peptide from different
-client CDSs could be merged.
+The fusion sequences were reconstructed from a selected reference transcript
+in STEP THREE; gaps and bases in the reconstructed insert are not independent
+read observations. STEP FOUR also searches these reference-derived sequences,
+often against the same transcriptome. Therefore a BLAST match, an exact
+reference match, or recurrence here is not independent validation of the
+original read-level assignment. Review junction ambiguity and reference
+provenance when interpreting the results.
 
-This version keys recurrence by gene plus identical full CDS sequence. Its
-accept/reject checks for each query/target pair are unchanged; the change is
-after acceptance. Each client gains support from every sample containing one
-or more accepted hits anywhere on that CDS. The hit list is retained
-separately, so multiple fragments and repeated hits still contribute to total
-fragment counts and the STEP SIX table. Coordinates are used for plotting and
-per-site multiplicity only; they do not determine recurrence eligibility.
+Inputs and candidate selection
+------------------------------
+The program requires exactly six TOPP2 STEP FOUR BLASTn hit tables and their
+corresponding matched nucleotide FASTAs, plus cDNA and CDS FASTAs and a GFF3
+annotation. Defaults are derived from the project layout and can be overridden
+with ``--blastn-dir``, ``--transcriptome``, ``--cds-fasta``, ``--gff``, and
+``--output-dir``. Use mutually compatible references: transcript IDs and
+coordinates must match the upstream reconstruction.
 
-Mandatory order of operations
------------------------------
-The viral coat-protein ATG is the sole translational start used to assess a
-fusion's frame. Frame classification is the FIRST biological decision and
-must use the complete, original fusion sequence. Do not trim, shift, or
-otherwise adjust the cDNA's 5' end to obtain an in-frame result, and do not
-start translation at a downstream Arabidopsis ATG to classify frame.
+Only records in the matched FASTAs are considered. For each record, candidate
+targets are the distinct BLAST subject IDs for that query plus the
+``transcript`` ID in its FASTA header, if present; the latter is considered
+even if not reported as a BLAST hit. BLAST alignment coordinates, scores, and
+identity are not used in the subsequent decision. Each candidate is checked
+against the same 1-based inclusive transcript interval from the query header.
+Repeated BLAST rows for the same query/target are collapsed.
 
-Stage A determines whether the original read carried the four-base forward
-adaptor ``AAGC`` by comparing a retained raw-junction probe with the matched
-transcript. A native cDNA that starts with ``AAGC`` is not treated as adaptor.
-The adaptor status is carried as metadata; this script validates the 20-nt
-viral leader and, when present, the additional four bases. An unresolved
-junction is written unchanged to ``AMBIGUOUS_ADAPTOR`` and cannot be frame-
-classified or counted. For resolved records, the complete leader is retained
-in fusion outputs and its full length determines the viral reading phase.
+Frame and acceptance rules
+--------------------------
+1. Require explicit ``viral_adaptor=present``, ``absent``, or ``ambiguous``
+   metadata. Missing or invalid status aborts the run. Ambiguous junctions are
+   audited and their unchanged sequences are written to ``AMBIGUOUS_ADAPTOR``;
+   they are neither frame-classified nor counted. Upstream ``none`` probes
+   are classified as absent without a transcript comparison, while candidate
+   probes may be resolved or marked ambiguous.
+2. For resolved candidates, validate the fixed 20-nt viral leader and optional
+   ``AAGC`` adaptor, and require the remaining insert to equal the candidate
+   transcript at the header interval exactly. Locate that transcript's full
+   CDS sequence exactly once in its cDNA; missing, absent, or repeated CDS
+   matches cannot supply a usable CDS interval. GFF3 supplies labels, not the
+   CDS coordinates used for this phase calculation.
+3. If the insert overlaps the CDS, compare the phase at the overlap implied
+   by translation from the viral ATG with the phase of the reference CDS.
+   The sequence is never shifted to rescue an out-of-frame fusion. Candidates
+   with a determinable frame are written to ``IN_FRAME`` or ``OUT_OF_FRAME``;
+   these are frame classes, not final acceptance sets. An in-frame candidate
+   can still fail a subsequent rule.
+4. Reject out-of-frame candidates. For the remaining candidates, reject a
+   stop in the viral translation frame before the CDS entry position. Extract
+   the CDS-overlapping fragment and translate complete reference-frame codons
+   up to the first stop. Partial leading codon bases are skipped only for
+   peptide translation, not removed from the fusion or nucleotide fragment.
+   Require at least six amino acids; a stop does not count.
 
-Only a fusion classified as ``in_frame`` may proceed to the downstream
-legitimacy checks and client-protein recurrence analysis. A fusion classified
-as ``out_of_frame`` is rejected from those analyses and written unchanged to
-the ``OUT_OF_FRAME`` FASTA set. Later extraction of the client peptide may use
-the annotated CDS phase to identify complete codons, but that extraction
-cannot change the earlier frame decision or the retained fusion sequence.
+Recurrence and outputs
+----------------------
+Accepted query/target assignments are grouped by gene and identical full CDS
+sequence. Same-gene isoforms with identical CDS sequences share a client ID;
+different genes or different CDS sequences remain separate. A client is
+supported once per distinct sample, regardless of fragment position or number
+of hits. The ``3_of_6`` through ``6_of_6`` directories are *exact* support
+categories, not cumulative minimum thresholds; clients with one or two
+supporting samples remain in the audit but have no such category output.
 
-For each query/target pair, the script:
+``candidate_audit.tsv`` records one decision per considered query/target.
+``legitimate_TOPP2_hits.xlsx`` contains the audit and category summaries.
+Each category has a client CSV and per-sample full-fusion FASTAs. Frame-class
+and category FASTAs retain the input sequence but use generated headers, not
+the complete original descriptions. ``client_fragment_positions_for_stepsix.tsv``
+groups accepted assignments for clients supported in 3-6 samples by client,
+sample, and exact 1-based inclusive amino-acid interval. Its ``Hit_Count`` and
+summary ``Total_Fragment_Count`` count accepted query/target assignments, not
+necessarily distinct biological fragments or molecules.
 
-1. Requires the full query record to begin with the known viral coat-protein
-   ATG sequence. This viral ATG is the sole start used for frame assessment.
-2. Uses explicit Stage A adaptor-status metadata to identify a 20- or 24-nt
-   leader. It never infers adaptor presence from an ``AAGC`` cDNA motif.
-   Only the cDNA insert after that leader is compared with the Araport11
-   transcript and annotated CDS.
-3. Before any downstream legitimacy check, compares the reading phase implied
-   by the viral start and cDNA overlap to the annotated CDS phase. The original
-   fusion is never trimmed or shifted to change or rescue its frame.
-4. writes the complete, unchanged fusion sequence to a per-sample
-   ``IN_FRAME`` or ``OUT_OF_FRAME`` FASTA set when its frame can be assessed.
-   An out-of-frame pair is rejected and cannot proceed to legitimacy checks or
-   recurrence counting. The FASTA header includes query and transcript IDs.
-   Ambiguous adaptor junctions are written to ``AMBIGUOUS_ADAPTOR`` unchanged
-   and excluded from frame calls; other rejected candidates remain documented
-   in the audit TSV.
-5. Only after the in-frame gate, rejects a 5'UTR-originated fusion if translation
-   from the viral ATG encounters a stop before the Arabidopsis CDS ATG.
-6. Extracts the client peptide in the annotated CDS frame. If the hit starts
-   partway through a CDS codon, the partial leading bases are skipped only
-   when translating the client peptide; they are retained in the fusion and
-   client nucleotide sequences. This peptide-extraction step does not
-   reclassify the fusion's frame.
-7. Requires at least six complete client amino acids (18 translated CDS
-   nucleotides) before the first in-frame stop codon. A terminal stop codon
-   does not count as an amino acid.
-8. Groups accepted candidates by gene and identical full CDS sequence, then
-   counts support once per distinct TOPP2 sample regardless of fragment
-   position or peptide sequence. Separate 3/6, 4/6, 5/6, and 6/6 outputs are
-   written.
-9. Writes per-hit amino-acid coordinates and per-site hit counts for STEP SIX
-   figure generation.
+The audit flags fragments occurring in multiple same-gene CDS isoforms; this
+is a sequence-substring ambiguity check and does not exclude the client from
+recurrence. Results depend on upstream mapping and adaptor decisions, the
+reference versions, and the six selected samples.
 
-The principal audit trail is a TSV row for every candidate/transcript pair,
-including the rejection reason when the candidate is discarded. A final XLSX
-contains an audit sheet and threshold-specific summary sheets. Frame-class
-FASTAs and threshold-specific nucleotide FASTAs retain full original fusions.
+Execution
+---------
+Python 3, Biopython, and openpyxl are required. Run
+``python3 consensus_nucleotide_hits.py --help`` for options. The companion
+SLURM wrapper is specific to the original cluster. References, audit rows,
+and accepted hits are held in memory. Output files are written directly and
+overwritten on rerun; an error can leave partial or mixed results in an
+existing output directory. Legacy files not written by this version are not
+removed.
 """
 
 import argparse
@@ -191,6 +197,8 @@ def build_isoform_collapse_map(
     belong to the same gene.
     """
 
+    # Group only within a gene: identical CDS strings from different genes
+    # must not pool sample support. The smallest transcript ID is stable.
     groups: Dict[Tuple[str, str], List[str]] = defaultdict(list)
     for target_id, cds in cds_sequences.items():
         gene_id = gff_annotations.get(target_id, {}).get(
@@ -260,6 +268,8 @@ def add_client_fragment_coordinates(
             f"{row['Record_ID']} -> {target_id}"
         )
 
+    # Translate the transcript-relative interval into the reference CDS
+    # coordinate system, skipping only the partial codon used for translation.
     cds_start = int(annotation["cds_start"])
     interval_start, _ = interval
     masked_start = max(interval_start, cds_start)
@@ -311,6 +321,8 @@ def consolidate_ambiguous_assignments(
             continue
 
         gene_id = row["Gene_ID"]
+        # This is an anywhere-in-CDS substring test, not a new alignment or
+        # proof that the original read uniquely identifies either isoform.
         matching_isoforms = {
             target_id
             for target_id in isoforms_by_gene[gene_id]
@@ -343,8 +355,8 @@ def build_cds_annotations(
     """
     Locate each CDS exactly once inside its cDNA.
 
-    Coordinates are zero-based, left-exclusive in Python slicing and
-    right-exclusive in Python slicing.  A status is recorded when a CDS
+    Coordinates are zero-based, start-inclusive and end-exclusive as in
+    Python slicing. A status is recorded when a CDS
     cannot be located unambiguously because some transcripts may lack CDS
     annotations or share repeated sequence.
     """
@@ -355,6 +367,8 @@ def build_cds_annotations(
         if cds is None:
             annotations[transcript_id] = {"status": "no_cds_annotation"}
             continue
+        # Require exactly one full-CDS occurrence; guessing among repeated
+        # positions would make the downstream reading phase ambiguous.
         first = transcript.find(cds)
         if first < 0:
             annotations[transcript_id] = {"status": "cds_not_found_in_transcript"}
@@ -394,6 +408,8 @@ def parse_gff_annotations(gff_path: Path) -> Dict[str, Dict[str, str]]:
             transcript_id = attributes.get("ID", "")
             if not transcript_id:
                 continue
+            # GFF supplies labels for grouping; CDS boundaries come from
+            # exact cDNA/CDS sequence matching, not GFF genomic coordinates.
             gene_id = attributes.get("Parent", "").split(".")[0]
             annotations[transcript_id] = {
                 "Gene_ID": gene_id,
@@ -432,6 +448,8 @@ def load_blast_hits(
                 query_id = (row.get("qseqid") or "").strip()
                 target_id = (row.get("sseqid") or "").strip()
                 if query_id and target_id:
+                    # Several HSP rows for the same query/subject still
+                    # represent one candidate assignment in this sample.
                     query_targets[query_id].add(target_id)
         sample_targets[dataset.sample] = query_targets
     return sample_targets
@@ -493,6 +511,8 @@ def exact_transcript_match(
         return False
     if transcript is None:
         return False
+    # Header coordinates belong to the upstream-selected transcript. Every
+    # alternative target is tested at those same coordinates, not realigned.
     interval_start, interval_end = interval
     leader_length = viral_leader_length(
         sequence,
@@ -595,6 +615,8 @@ def classify_candidate(
 
     sequence = str(record.seq).upper()
     adaptor_status = metadata.get("viral_adaptor", "")
+    # An ambiguous boundary changes the possible fusion phase; do not make a
+    # frame call from the provisional sequence representation.
     if adaptor_status == "ambiguous":
         base["Viral_Adaptor_Present"] = "ambiguous"
         base["Candidate_Status"] = "reject"
@@ -645,6 +667,8 @@ def classify_candidate(
     cds_start = int(cds["cds_start"])
     cds_end = int(cds["cds_end"])
 
+    # Coordinate comparisons are half-open in transcript space. A candidate
+    # without CDS overlap has no CDS phase at which to classify the fusion.
     overlap_start = max(interval_start, cds_start)
     overlap_end = min(interval_end, cds_end)
     if overlap_start >= overlap_end:
@@ -661,6 +685,8 @@ def classify_candidate(
     fragment_offset = overlap_start - interval_start
     # This phase comparison uses the unmodified fusion sequence. A match means
     # translation initiated at the viral ATG enters the annotated CDS frame.
+    # Both phases describe the same overlapping nucleotide: one measured from
+    # the viral ATG, the other from the start of the reference CDS.
     viral_phase = (leader_length + fragment_offset) % 3
     cds_phase = (overlap_start - cds_start) % 3
     base["Viral_Phase_at_CDS"] = str(viral_phase)
@@ -679,6 +705,8 @@ def classify_candidate(
         base["Rejection_Reason"] = "out_of_frame"
         return base
 
+    # Check before extracting client codons so a downstream CDS translation
+    # cannot conceal a stop encountered in the viral reading frame.
     stop_position = first_stop(sequence)
     stop_before_cds = (
         stop_position is not None
@@ -712,6 +740,8 @@ def classify_candidate(
     client_protein = (
         translated if first_stop_index < 0 else translated[:first_stop_index]
     )
+    # The nucleotide audit keeps a first stop codon, if present, while the
+    # amino-acid count excludes it and any sequence after it.
     client_cds_length = len(client_protein) * 3
     if first_stop_index >= 0:
         client_cds_length += 3
@@ -907,6 +937,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Build reference lookups once for all six datasets. Input references
+    # must match the IDs and transcript coordinates used upstream.
     datasets = discover_datasets(args.blastn_dir)
     transcripts = read_sequences(args.transcriptome)
     cds_sequences = read_sequences(args.cds_fasta)
@@ -958,6 +990,8 @@ def main() -> None:
                         f"{dataset.fasta_path}: {record.id}. Regenerate the "
                         "paired-trimming through STEPFOUR outputs."
                     )
+                # Always include the upstream reconstruction target when
+                # present, even if BLAST did not report it for this query.
                 target_ids = set(sample_targets[dataset.sample].get(record_id, set()))
                 if metadata.get("transcript"):
                     target_ids.add(metadata["transcript"])
@@ -988,6 +1022,8 @@ def main() -> None:
                         ambiguous_adaptor_records_by_sample[dataset.sample].add(
                             (record.id, str(record.seq))
                         )
+                    # Record the frame independently of final acceptance:
+                    # later stop or length checks can reject an in-frame row.
                     frame_status = row["Frame_Status"]
                     if frame_status in ("in_frame", "out_of_frame"):
                         frame_records_by_sample[dataset.sample][
@@ -1025,6 +1061,8 @@ def main() -> None:
                 for row, _ in candidate_rows:
                     audit_rows.append(row)
 
+    # Ambiguity is an annotation on accepted assignments, not an additional
+    # rejection gate or a change to the already accumulated sample support.
     consolidate_ambiguous_assignments(
         audit_rows,
         cds_sequences,
@@ -1079,6 +1117,9 @@ def main() -> None:
         qualifying_set = set(qualifying)
         for client_id in qualifying:
             samples = sorted(client_samples[client_id])
+            # Hits count query/target assignments. Multiple target assignments
+            # may describe the same reconstructed query and inflate this
+            # count relative to the number of distinct molecules.
             hits = client_hits[client_id]
             representative_hit = hits[0]
             target_ids = sorted({hit["Target_ID"] for hit in hits})
@@ -1211,22 +1252,4 @@ STEP SIX fragment-position rows: 706
 Outputs written under: /scratch/adownie/TOPP2/STEPFIVE/APPLY_FILTERS/ALL_IN/11_23_2026nt/RESULTS
 Completed: Wed Dec 16 08:57:32 EST 2026
 
-Job ID: 39583132
-Compute host: rome060
-Started: Sat Dec 12 16:05:38 EST 2026
-Working directory: /scratch/adownie/TOPP2
-/usr/bin/python3
-Validated six BLASTn table/FASTA pairs and all reference files.
-Transcriptome: /scratch/adownie/TOPP2/STEPTHREE/Arabidopsis_transcriptome/Araport11_cdna_20240409.gz
-CDS reference: /scratch/adownie/TOPP2/STEPTHREE/Arabidopsis_transcriptome/Araport11_cds_20240409.gz
-GFF3 annotations: /scratch/adownie/TOPP2/STEPTHREE/Arabidopsis_transcriptome/Araport11_GFF3_genes_transposons.20250813.gff.gz
-Processed TOPP2 samples: 6
-Candidate/target audit rows: 270371
-Accepted distinct client peptides: 1195
-3/6 client peptides: 84
-4/6 client peptides: 10
-5/6 client peptides: 1
-6/6 client peptides: 0
-Outputs written under: /scratch/adownie/TOPP2/STEPFIVE/APPLY_FILTERS/ALL_IN/11_23_2026nt/RESULTS
-Completed: Sat Dec 12 16:08:13 EST 2026
 """
