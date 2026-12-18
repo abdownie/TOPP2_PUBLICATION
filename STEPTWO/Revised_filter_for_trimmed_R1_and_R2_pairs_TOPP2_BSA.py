@@ -24,10 +24,10 @@ For each experimental pair:
    and R1 ``junction_probe`` metadata. Quality scores and original identifiers
    are discarded.
 2. Remove duplicate sequence pairs from the comparison work, while preserving
-   every experimental record in the final output. Compare each distinct
-   experimental pair with length-compatible negative-control pairs. The R1 and
-   R2 edit distances must both be within their respective 20% length-based
-   limits against the same negative-control pair for it to be a match.
+   the order and multiplicity of retained experimental records. Compare each
+   distinct experimental pair with length-compatible negative-control pairs.
+   The R1 and R2 edit distances must both be within their respective 20%
+   length-based limits against the same negative-control pair for a match.
 3. Group distinct experimental pairs by R1, then use RapidFuzz's batched
    distance matrix to compare each unique experimental R1 once. Process small
    query/control blocks so pairs already identified as BSA-like can stop early
@@ -39,15 +39,15 @@ For each experimental pair:
    A can determine adaptor status against the transcript reference.
 
 Run this program with `--resume` to reuse a sample's existing outputs when both
-compressed FASTA files contain matching generated IDs from the beginning to
-EOF. This is useful if a scheduled job is requeued: completed samples are
-preserved, while incomplete output pairs are regenerated.
+compressed FASTA files parse through EOF with matching consecutive generated
+IDs and an R1 junction-probe field. This check does not verify input provenance,
+parameter settings, or the expected record count: even two valid files
+truncated at the same record, or two empty FASTAs, can pass. Regenerate outputs
+without `--resume` when inputs or settings change, or completion is uncertain.
+The writer writes directly to the final paths rather than publishing an atomic
+pair of files.
 
 Important behavior and limitations:
-- Some trimmed FASTQ paths in the STEPTWO A directories were symlinks (pointers)
-  to `/scratch/adownie/data/fastq/...`. Those links have now been replaced by
-  local copies in the A directories; the external target files were left
-  untouched.
 - `load_trimmed_pairs` discards input quality scores but preserves the short
   raw junction probe. Output is FASTA, which stores sequences and the probe
   without inventing quality scores.
@@ -56,13 +56,21 @@ Important behavior and limitations:
   the approximate R1 search still compares each distinct experimental R1 with
   many length-compatible control R1 sequences. Large datasets may take a long
   time even though the distance calculation itself is implemented in RapidFuzz.
+- The `UNIQUE_filtered` output name does not mean retained records are unique:
+  deduplication reduces comparison work only. Original read IDs and qualities
+  are not recoverable from the output.
+- This script compares already-trimmed sequences to BSA controls; it does not
+  independently validate viral or adaptor boundaries. Those decisions are made
+  by the paired trimmer, and ambiguous junctions require downstream assessment.
+- Paths, sample lists, and thread settings are hard-coded for the original
+  environment and must be adjusted before use elsewhere.
 
 The script imports Biopython, NumPy, and RapidFuzz in addition to Python
 standard library modules. NumPy holds RapidFuzz's batched distance results.
 `threshold` is a maximum edit-distance fraction, not a read quality threshold.
-All configured input files are required; a missing file, unequal mate count,
-or mismatched mate identifier stops the run instead of silently producing
-incomplete results.
+All configured input files must be present and readable. When inputs are
+loaded, unequal mate counts or mismatched identifiers stop the run; `--resume`
+does not parse experimental inputs for samples whose outputs are skipped.
 
 Author: Pontius
 Date: 11_17_2026
@@ -160,7 +168,8 @@ def load_trimmed_pairs(r1_file, r2_file):
     Returns:
         list: Pairs [(trimmed_R1, trimmed_R2, junction_probe), ...].
 
-    Only sequences are kept; identifiers and per-base qualities are discarded.
+    Sequences and the R1 junction probe are kept; identifiers and per-base
+    qualities are discarded.
     Before each pair is accepted, the loader checks that the mate identifiers
     agree and that neither FASTQ ends before the other.
     """
@@ -495,7 +504,7 @@ def write_filtered_output(filtered_pairs, r1_out_file, r2_out_file):
 
 
 def filtered_output_pair_is_complete(r1_out_file, r2_out_file):
-    """Check that both existing FASTA outputs contain the same complete ID series."""
+    """Check paired FASTA structure, not provenance or expected record count."""
     if not (os.path.isfile(r1_out_file) and os.path.isfile(r2_out_file)):
         return False
 
