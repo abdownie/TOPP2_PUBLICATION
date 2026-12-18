@@ -4,9 +4,10 @@ This repository contains scripts for processing paired-end Illumina reads from
 two *Arabidopsis thaliana* seed, phage display libraries selected with recombinant,
 biochemically active TYPE ONE PROTEIN PHOSPHATASE 2 (TOPP2), alongside bovine
 serum albumin (BSA) negative controls. The stages demultiplex and trim reads,
-remove BSA-like pairs, reconstruct transcript-supported inserts, and classify
-candidate TOPP2 client fragments. A sequence match or recurrence is not, by
-itself, proof of direct binding, protein function, or biological activity.
+remove read pairs also detected in BSA-selected, negative control samples, 
+reconstruct transcript-supported inserts, and classify candidate TOPP2 client 
+fragments. A sequence match or recurrence is not, by itself, proof of direct 
+binding, protein function, or biological activity.
 
 ## Pipeline at a glance
 
