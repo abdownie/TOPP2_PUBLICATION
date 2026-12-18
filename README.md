@@ -1,60 +1,180 @@
-These are a series of steps used to take raw, Illumina paired-end reads from two phage display, _Arabidopsis thaliana_ seed libraries selected by recombinant, biochemically active,
-TYPE ONE PROTEIN PHOSPHATASE2 (TOPP2) and provide a list of in-frame client proteins directly bound by the phosphatase. 
+# TOPP2 phage-display sequencing pipeline
 
-**STEPONE:** Demultiplexes the hits into three replications of hits from three replications of phage display seed library one, three replications of seed library two, and three 
-replications from BOVINE SERUM ALBUMIN negative control, based on a 3 base pair bar code.
+This repository contains scripts for processing paired-end Illumina reads from
+two *Arabidopsis thaliana* seed libraries selected with recombinant,
+biochemically active TYPE ONE PROTEIN PHOSPHATASE 2 (TOPP2), alongside bovine
+serum albumin (BSA) negative controls. The stages demultiplex and trim reads,
+remove BSA-like pairs, reconstruct transcript-supported inserts, and classify
+candidate TOPP2 client fragments. A sequence match or recurrence is not, by
+itself, proof of direct binding, protein function, or biological activity.
 
-Demultiplex paired-end Illumina reads using a three-base barcode in R1 and a near-exact sequence motif at a fixed position in R1. Both mates of each accepted pair are written to 
-the same sample output. Pairs that fail the checks go to the unassigned outputs. Assignment counts and percentages are printed at the end.
+## Pipeline at a glance
 
-Important when moving this script to another computer:
-- The two named input files must already be in the "RAW DATA" directory beside this script. The script does not locate or download the FASTQs.
-- The output directory is created automatically if possible. Output files are written to a temporary directory and replace files with the same names only after both inputs have
-     been processed and validated successfully.
-- The compressed inputs are decompressed as they are read; no full-size uncompressed copies are created. The demultiplexed output files are also gzip compressed.
+| Step | Purpose | Main output |
+| --- | --- | --- |
+| STEPONE | Demultiplex paired FASTQ reads by R1 barcode and motif. | Nine sample pairs and paired unassigned FASTQs. |
+| STEPTWO | Trim mates together, then remove experimental pairs similar to BSA controls. | Six experimental paired FASTAs. |
+| STEPTHREE | Find transcript-supported pairs, process the 3′ UTR, and translate from the viral start codon. | Concordant cDNA, processed cDNA, and translated FASTAs with reports. |
+| STEPFOUR | Search translated proteins against the Araport11 protein reference with BLASTP. | Matched/unmatched protein FASTAs and BLAST reports. |
+| STEPFIVE | Assess nucleotide fusions for coding-frame agreement and recurrent client-protein fragments. | Candidate audit, frame classes, recurrence summaries, and client outputs. |
 
-Program flow and data contract:
-1. Resolve the input and output paths from this script's location, then check that both input files exist.
-2. Read and validate one four-line record from each compressed FASTQ. Check sequence/quality lengths, normalize common `/1`/`/2` and Illumina mate markers, and require the R1 and
-     R2 identifiers to match.
-4. Use only the R1 sequence to choose an output: extract its three-base barcode from sequence positions 3-5, then compare the following fixed-length window with `motif`. A known
-     barcode and a distance no greater than `motif_max_mismatch` are both required for sample assignment.
-6. Write the original R1 and R2 records together to temporary sample files, or together to temporary unassigned files if an assignment check fails. Record the first 50 retained R1
-     reads for each sample in a separate temporary Excel workbook; unassigned reads are not included. R2 is passed through unchanged; its sequence is not examined.
-8. After both inputs end together and all records pass validation, replace the final output files with the completed temporary files, then report counts and percentages of input
-     pairs processed for each barcode and unassigned.
+Run the stages in order, and use each script's `--help` and configuration
+sections to identify its inputs, paths, and options. The scripts use
+environment-specific paths and are not all wired together as a turnkey
+workflow; see [Configuration and handoff notes](#configuration-and-handoff-notes).
 
-The script expects ordinary four-line FASTQ records, matching record order and counts in the two mates, and sequence layout with the barcode at positions 3-5 and the motif starting 
-immediately after the assumed five-base prefix. It checks record structure, sequence/quality lengths, paired identifiers, and that both files end together. It does not verify the 
-first two prefix bases ("TC"); that remains an assumption of the input format.
+## STEPONE — demultiplex paired reads
 
+Run `STEPONE/STEP ONE Demultiplex the BSA TOPP2 hits.py` on the paired,
+gzip-compressed raw FASTQs named in the script. Place both files in
+`STEPONE/RAW DATA/`. The script reads both mates in lockstep and checks FASTQ
+record structure, sequence/quality lengths, matching normalized read IDs, and
+matching file lengths.
 
+Only R1 determines sample assignment. The script extracts the three-base
+barcode from positions 3–5 and compares the fixed 23-base window immediately
+after the assumed five-base prefix with the expected motif. A barcode must
+match exactly and the motif may differ by at most three Levenshtein edits.
+R2 is passed through unchanged with its R1 mate. The nine barcodes represent
+three replicates from each of the two seed libraries and three BSA-control
+replicates. Pairs with a short R1, unknown barcode, incomplete motif window,
+or motif outside the allowed distance are written together to unassigned
+files; they are not discarded.
 
-**STEPTWO:** This program reads the 9 named, gzip-compressed R1 sample files produced by STEPONE. It does not read R2, combine mates, or process STEPONE's unassigned reads. Each input is 
-processed independently.
+Outputs are written under `STEPONE/TOPP2_BSA_demultiplexed/`: paired compressed
+R1/R2 FASTQs for each barcode, `unassigned_R1.fastq.gz` and
+`unassigned_R2.fastq.gz`, and one Excel workbook per sample with up to the
+first 50 assigned R1 records. Outputs are staged and replace files with the
+same names only after processing and validation succeed. The script assumes
+the first two prefix bases are `TC` but does not check them.
 
-For each R1 record, the program:
-1. Parses the FASTQ sequence and its Phred quality scores.
-2. Removes the fixed-length 5-prime prefix configured below. The prefix is assumed to contain a two-base read marker, a three-base barcode, and the constant sequence; the program does
-     not check that those bases match.
-4. If the remaining sequence starts with "AAGC", removes those four bases. Otherwise, prepends "AATTC" and assigns quality score 0 to those inserted bases.
-5. At the three prime end of the R1 reads, the program removes the first occurrence of "AAGCTTG" and everything after it, if found.
-6. Writes the trimmed record, preserving the remaining quality scores.
-7. Writes a companion R1 record with the viral coat-protein start segment retained before the same trimmed sequence. The existing trimmed output is unchanged and remains the input
-     used by the STEPTWO BSA filter.
+## STEPTWO — pair-synchronous trimming and BSA filtering
 
-Outputs are written beside this script:
-- One gzip-compressed *_R1_trim.fastq.gz file for each successfully processed input sample.
-- One gzip-compressed *_R1_trim_with_virus.fastq.gz companion per sample, containing the viral translation-start segment and the trimmed R1 sequence.
-- One *_R1_validation.csv per sample, containing the first 100 record IDs and their before, trimmed, and virus-retained sequences (not a complete
-  per-read validation report).
-- processing_log.txt, containing each worker's result and elapsed run time.
+The paired trimming entry point is
+`STEPTWO/PAIRED_READ_TRIMMING_FUNCTION_TOPP2_BSA.py`. It reads each sample's R1
+and R2 together, checks their IDs and record counts, and applies the R1 and R2
+trimming rules. Required 5′ sequence matches are checked with bounded edit
+distances. Candidate 3′ viral boundaries are checked against the opposite
+mate; trimming is confirmed only with at least 25 aligned bases and 90%
+identity. Unconfirmed candidate sequence is retained and reported. When
+either mate fails its required 5′ match, neither trimmed read is kept: both
+original records are written to their respective `UNFOUND` outputs.
 
-The program uses up to 18 worker processes and streams both FASTQ outputs to limit per-sample memory use. `threshold` is defined below but is not used by the current trimming logic.
+Successful pairs produce compressed trimmed R1 and R2 FASTQs. R1 also has a
+`_R1_trim_with_virus.fastq.gz` variant with the viral translation-start
+segment retained. Its header records a `junction_probe` (up to 32 raw bases)
+for later junction assessment. Per-sample validation CSVs contain the first
+100 input pairs; the processing log reports run-wide counts. Do not run the
+standalone R1 and R2 trimmers independently for this workflow, because their
+outputs are not guaranteed to remain synchronized.
 
-**STEPTHREE**
+After paired trimming, run
+`STEPTWO/Revised_filter_for_trimmed_R1_and_R2_pairs_TOPP2_BSA.py`. It combines
+the three BSA-control replicate pairs as a comparison set and processes the
+six experimental replicate pairs. A pair is removed only when both its R1
+and R2 are within the configured 20%-of-read-length edit-distance limits of
+the same negative-control pair. Retained mates are written as compressed
+FASTA with generated IDs; the R1 header preserves `junction_probe`. Despite
+the `UNIQUE_filtered` filename, repeated experimental records remain in the
+output. Input qualities and original read IDs are not retained. The optional
+`--resume` flag reuses output pairs that pass a structural completeness check;
+it does not verify their provenance or expected record count.
 
-**STEPFOUR**
+## STEPTHREE — reference-supported inserts and translation
 
-**STEPFIVE**
+STEPTHREE consists of three scripts:
 
+1. `STEPTHREE/A_CONCORDANT_PAIRS/identify_concordant_pairs.py` aligns distinct
+   R1 and R2 sequences to the Araport11 cDNA reference with BLASTN. It retains
+   pairs with compatible plus-strand R1 and minus-strand R2 alignments to the
+   same transcript, subject to the configured identity and query-coverage
+   thresholds. It uses the reference transcript interval between the reads to
+   reconstruct the insert, adds the viral leader, and uses the R1
+   `junction_probe` to assess whether the AAGC adaptor is present, absent, or
+   ambiguous. It writes `concordant_<sample>.fasta.gz` and a per-pair
+   `concordance_<sample>.csv`. The reconstructed sequence is reference-derived;
+   it does not preserve read variants or unaligned ends.
+2. `STEPTHREE/B_REMOVE_3UTR/remove_3utr.py` checks concordant records against
+   the cDNA and 3′ UTR FASTAs. It trims only when the reference UTR is an exact
+   transcript suffix and the read crosses the boundary with the complete
+   preceding stop codon. The viral leader and stop codon are retained. Records
+   that cannot be safely trimmed are passed through unchanged, with the reason
+   recorded in `utr_report_<sample>.csv`. Each sample also gets a
+   `trimmed_3utr_concordant_<sample>.fasta.gz` output.
+3. `STEPTHREE/C_TRANSLATE_HITS/translate_hits.py` translates each processed
+   nucleotide sequence from the viral coat-protein ATG in the viral reading
+   frame, using the standard genetic code through the first in-frame stop.
+   It writes `translated_trimmed_3utr_concordant_<sample>.faa.gz` and a
+   `translation_report_<sample>.csv`. This translation does not establish
+   agreement with the Arabidopsis coding frame; ambiguous adaptor records are
+   translated as supplied rather than resolved or excluded.
+
+Use compatible transcript and UTR references from the same annotation release.
+The concordance and UTR reports retain decisions and reasons for review.
+
+## STEPFOUR — BLASTP protein-reference filtering
+
+`STEPFOUR/filter_araport11_hits.py` searches the STEPTHREE translated
+`translated_*.faa.gz` queries against a gzip-compressed Araport11 protein
+FASTA. It builds a temporary BLAST protein database, then runs BLASTP for each
+sample (default E-value cutoff `1e-5`, up to 10 target sequences, and up to
+eight sample workers). Queries with a BLASTP hit are written to
+`matched_<sample>.faa.gz`; queries without hits go to
+`unmatched_<sample>.faa.gz`. Per-query BLAST tabular hits and best-hit
+summaries are written as TSV and CSV reports. The matched FASTA contains the
+complete query, including the viral leader; BLASTP performs local alignments.
+
+This step requires Biopython and the BLAST+ executables `makeblastdb` and
+`blastp` on `PATH`. Use `--input-dir`, `--proteome`, and `--output-dir` to
+select the translated queries, protein reference, and destination.
+
+## STEPFIVE — nucleotide frame and client-fragment assessment
+
+`STEPFIVE/consensus_nucleotide_hits.py` assesses nucleotide fusion candidates
+using BLASTN hit tables, their matched nucleotide FASTAs, and compatible
+Araport11 cDNA, CDS, and GFF3 references. For each candidate, it checks the
+transcript interval, adaptor status, viral-to-CDS reading frame, and whether
+an in-frame stop occurs before CDS entry. It rejects out-of-frame candidates
+and candidates with a premature stop, then requires at least six amino acids
+of CDS-overlapping fragment.
+
+Accepted assignments are grouped by gene and identical full CDS sequence.
+Support is counted once per distinct sample; `3_of_6` through `6_of_6` are
+exact recurrence categories, not cumulative minimums. The script writes
+`candidate_audit.tsv`, `legitimate_TOPP2_hits.xlsx`, frame-class FASTAs,
+per-category client CSVs and full-fusion FASTAs, and
+`client_fragment_positions_for_stepsix.tsv`. Ambiguous adaptor records are
+audited separately and are not frame-classified. The reports support candidate
+prioritization; they do not prove direct physical interaction.
+
+Run `python3 STEPFIVE/consensus_nucleotide_hits.py --help` for the required
+reference and input-directory options. Python, Biopython, and openpyxl are
+required.
+
+## Configuration and handoff notes
+
+Before running on another machine, update environment-specific paths, sample
+lists, and reference locations in the scripts or supply their command-line
+options. In particular, check the following handoffs against the current
+repository layout:
+
+- The STEP TWO paired driver imports modules from
+  `A_R1_READ_TRIMMING_FUNCTION_TOPP2_BSA/` and
+  `A_R2_READ_TRIMMING_FUNCTION_TOPP2_BSA/`, but the checked-in STEP TWO
+  directory currently contains the standalone R1/R2 modules at its top level
+  rather than those import-package directories.
+- STEP THREE's translation script and STEP FOUR's default query directory
+  point to environment-specific locations that do not match the preceding
+  stage's default output directories. Supply the actual STEP THREE translated
+  FASTA directory to STEP FOUR.
+- STEP FOUR performs BLASTP on protein FASTAs and writes protein match files.
+  STEP FIVE instead requires six BLASTN hit tables and matched nucleotide
+  FASTAs. The current STEP FOUR script does not create those STEP FIVE inputs;
+  provide the required nucleotide-search outputs separately or reconcile the
+  intended handoff before treating the repository as an end-to-end runnable
+  pipeline.
+
+Dependencies vary by stage: STEPONE uses RapidFuzz and openpyxl; STEPTWO uses
+Biopython, RapidFuzz, and NumPy; STEPTHREE concordance requires Biopython and
+BLAST+ (`makeblastdb`, `blastn`); STEPFOUR requires Biopython and BLAST+
+(`makeblastdb`, `blastp`); and STEPFIVE requires Biopython and openpyxl.
